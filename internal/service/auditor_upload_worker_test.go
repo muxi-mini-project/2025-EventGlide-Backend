@@ -278,11 +278,11 @@ func TestAuditorWorkerStopCancelsUpload(t *testing.T) {
 		entered:        make(chan struct{}, 1),
 		canceled:       make(chan struct{}, 1),
 	}
-	posts := &fakePendingPosts{posts: []model.Post{{Id: 1001, StudentID: "S1"}}}
-	w := newWorkerForTest(posts, svc)
+	acts := &fakePendingActivities{acts: []model.Activity{{Id: 1001, StudentID: "S1"}}}
+	w := newWorkerForTest(acts, svc)
 
 	// 未 Start 时 Stop 是幂等空操作。
-	newWorkerForTest(posts, &fakeAuditorSvc{}).Stop()
+	newWorkerForTest(acts, &fakeAuditorSvc{}).Stop()
 
 	w.Start(context.Background())
 	select {
@@ -327,7 +327,7 @@ func TestWorkerRevokeInvokesService(t *testing.T) {
 	svc := &fakeAuditorSvc{}
 	w := newWorkerForTest(&fakePendingActivities{}, svc)
 
-	w.revoke()
+	w.revoke(context.Background())
 
 	if svc.revokeCnt != 1 {
 		t.Fatalf("expected 1 revoke round, got %d", svc.revokeCnt)
