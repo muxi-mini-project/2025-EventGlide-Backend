@@ -33,6 +33,8 @@ type ListPostsResp struct {
 	IsCollect  string `json:"isCollect"`
 	IsChecking string `json:"isChecking"`
 	Visibility string `json:"visibility"`
+	// RejectReason 仅审核不通过时返回，且只有作者能看到被驳回的帖子（见 PostDao.SetEffectForViewer）。
+	RejectReason string `json:"rejectReason"`
 }
 
 type LoadPostDraftResp struct {

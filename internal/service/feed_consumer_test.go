@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/raiki02/EG/config"
 	"github.com/raiki02/EG/internal/dao"
 	"github.com/raiki02/EG/pkg/logger"
 	"github.com/redis/go-redis/v9"
@@ -65,7 +66,7 @@ func newFeedServiceForTest(t *testing.T) (*FeedService, *fakeFeedMQ, sqlmock.Sql
 		t.Fatal(err)
 	}
 
-	fd := dao.NewFeedDao(gdb, &logger.LoggerSet{Feed: zap.NewNop()})
+	fd := dao.NewFeedDao(gdb, &config.Conf{}, &logger.LoggerSet{Feed: zap.NewNop()})
 	fmq := &fakeFeedMQ{}
 	return &FeedService{fd: fd, mq: fmq, l: zap.NewNop()}, fmq, mock
 }

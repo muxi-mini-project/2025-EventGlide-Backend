@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/raiki02/EG/config"
+	"github.com/raiki02/EG/internal/model"
 	"github.com/raiki02/EG/pkg/logger"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -64,7 +66,7 @@ func TestClaimForUploadSQL_ConditionIsGuarded(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lease := now.Add(time.Minute)
 
-	mock.ExpectExec("WHERE id = \\? AND pushed_at IS NULL AND \\(claimed_at IS NULL OR claimed_at <= \\?\\)").
+	mock.ExpectExec("WHERE id = \\? AND pushed_at IS NULL AND revoked_at IS NULL AND \\(claimed_at IS NULL OR claimed_at <= \\?\\)").
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
 	ok, err := repo.ClaimForUpload(context.Background(), 42, now, lease)
@@ -73,6 +75,27 @@ func TestClaimForUploadSQL_ConditionIsGuarded(t *testing.T) {
 	}
 	if ok {
 		t.Fatalf("expected claim to fail when RowsAffected=0")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestResetPushedSQL 断言重推只清 pushed_at，且只对仍未出结论、未被撤销、目标帖子仍在
+// 审核中的表单生效：已出结论的不需要再审，撤销过的行不该被复活，目标已出结论的帖子
+// 也不会被 worker 重新捞出（清 pushed_at 等于把这行藏起来），此时必须返回 false。
+func TestResetPushedSQL(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectExec("UPDATE `auditor_form` SET `pushed_at`=\\? WHERE \\(id = \\? AND status = \\? AND revoked_at IS NULL\\) AND \\(EXISTS \\(SELECT 1 FROM post p WHERE p.id = auditor_form.activity_id AND p.is_checking = \\?\\)\\)").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	requeued, err := repo.ResetPushed(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !requeued {
+		t.Fatalf("expected requeue when the post is still under audit")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -95,12 +118,16 @@ func TestReleaseClaimSQL(t *testing.T) {
 	}
 }
 
-// TestFindPushedPendingSQL 断言对账查询按 id 游标只取"已推送但平台仍 pending"且未被撤销的表单。
+// TestFindPushedPendingSQL 断言对账查询按 id 游标只取"已推送但平台仍 pending"且未被撤销的表单，
+// 且目标仍可能需要结论：未过期活动，或仍在审核中（checking）的帖子。
 func TestFindPushedPendingSQL(t *testing.T) {
 	repo, mock := newAuditorDaoForTest(t)
 
-	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE \\(pushed_at IS NOT NULL AND status = \\? AND subject <> \\? AND revoked_at IS NULL AND id > \\?\\) AND \\(EXISTS \\(SELECT 1 FROM activity a WHERE a.id = auditor_form.activity_id AND a.end_time > \\?\\)\\) ORDER BY id ASC LIMIT \\?").
-		WithArgs("pending", "post", int64(10), sqlmock.AnyArg(), 100).
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE \\(pushed_at IS NOT NULL AND status = \\? AND revoked_at IS NULL AND id > \\?\\).*"+
+		"subject = \\? AND EXISTS \\(SELECT 1 FROM activity a WHERE a.id = auditor_form.activity_id AND a.end_time > \\?\\).*"+
+		"subject = \\? AND EXISTS \\(SELECT 1 FROM post p WHERE p.id = auditor_form.activity_id AND p.is_checking = \\?\\).*"+
+		"ORDER BY id ASC LIMIT \\?").
+		WithArgs("pending", int64(10), "activity", sqlmock.AnyArg(), "post", "checking", 100).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
 			AddRow(42, 7, "activity", "pending"))
 
@@ -110,6 +137,29 @@ func TestFindPushedPendingSQL(t *testing.T) {
 	}
 	if len(forms) != 1 || forms[0].Id != 42 {
 		t.Fatalf("expected one form id=42, got %+v", forms)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFindOrphanPendingPostFormsSQL 锁定"待撤销帖子表单"的判据：subject='post'、仍为 pending、
+// 未被撤销，且对应帖子已不存在（孤儿）。帖子是硬删除，故该判据精确等价于"帖子已被删"；
+// 只取 pending 是为了不动平台已出结论的审核记录。
+func TestFindOrphanPendingPostFormsSQL(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE \\(subject = \\? AND status = \\? AND revoked_at IS NULL AND id > \\?\\) AND NOT EXISTS \\(SELECT 1 FROM post p WHERE p.id = auditor_form.activity_id\\) ORDER BY id ASC LIMIT \\?").
+		WithArgs("post", "pending", int64(10), 50).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "pushed_at"}).
+			AddRow(9, 1001, "post", nil))
+
+	forms, err := repo.FindOrphanPendingPostForms(context.Background(), 10, 50)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(forms) != 1 || forms[0].Id != 9 {
+		t.Fatalf("expected the single orphan form, got %+v", forms)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -211,6 +261,30 @@ func TestUpdateIfPendingSkipsWhenUnchanged(t *testing.T) {
 	mock.ExpectCommit()
 
 	if err := repo.UpdateIfPending(context.Background(), 42, "pending"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestUpdateIfPendingPostSyncsPost 对账把平台结论写回帖子表单时，要经 AfterUpdate 把帖子
+// 从 checking 推进到 pass；帖子靠这条路径补齐丢失的回调。
+func TestUpdateIfPendingPostSyncsPost(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\?.*FOR UPDATE").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subject", "activity_id"}).
+			AddRow(42, "pending", "post", 1001))
+	mock.ExpectExec("UPDATE `auditor_form` SET").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'pass' WHERE id = \\? AND is_checking IN \\('checking','reject'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	if err := repo.UpdateIfPending(context.Background(), 42, "pass"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -449,6 +523,139 @@ func TestParkAsPendingKeepsConcurrentConclusion(t *testing.T) {
 	}
 }
 
+// TestAuditorFormAfterUpdatePassesPost 帖子回调通过时把帖子从 checking 推进到 pass；
+// 只允许从 checking 迁移，保证迟到/重复回调不会改写已有结论。
+func TestAuditorFormAfterUpdatePassesPost(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\? ORDER BY `auditor_form`.`id` LIMIT \\?").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
+			AddRow(42, 1001, "post", "pending"))
+	mock.ExpectExec("UPDATE `auditor_form` SET `status`=\\?,`reason`=\\?,`updated_at`=\\? WHERE `id` = \\?").
+		WithArgs("pass", "", sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'pass' WHERE id = \\? AND is_checking IN \\('checking','reject'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := repo.Update(context.Background(), 42, "pass", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAuditorFormAfterUpdateRejectDemotesPost 平台把已通过的帖子改判不通过时，
+// 帖子必须下架：SQL 要允许 pass -> reject，否则平台显示驳回而用户侧仍可见。
+func TestAuditorFormAfterUpdateRejectDemotesPost(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\? ORDER BY `auditor_form`.`id` LIMIT \\?").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
+			AddRow(42, 1001, "post", "pass"))
+	mock.ExpectExec("UPDATE `auditor_form` SET `status`=\\?,`reason`=\\?,`updated_at`=\\? WHERE `id` = \\?").
+		WithArgs("reject", "", sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'reject' WHERE id = \\? AND is_checking IN \\('checking','pass'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := repo.Update(context.Background(), 42, "reject", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAuditorFormAfterUpdatePostWarnsOnDivergence 结论文本没命中、且帖子当前状态既不是目标值
+// 也不是空（例如历史遗留的其他审核状态）时，不能静默当成"已落库"：要告警，
+// 否则这类分歧只能靠用户投诉发现。
+func TestAuditorFormAfterUpdatePostWarnsOnDivergence(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	buf := captureStdLog(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\? ORDER BY `auditor_form`.`id` LIMIT \\?").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
+			AddRow(42, 1001, "post", "pending"))
+	mock.ExpectExec("UPDATE `auditor_form` SET `status`=\\?,`reason`=\\?,`updated_at`=\\? WHERE `id` = \\?").
+		WithArgs("pass", "", sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'pass' WHERE id = \\? AND is_checking IN \\('checking','reject'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT COALESCE\\(is_checking, ''\\) FROM `post` WHERE id = \\?").
+		WithArgs(int64(1001)).
+		WillReturnRows(sqlmock.NewRows([]string{"is_checking"}).AddRow("pending_auditor"))
+
+	if err := repo.Update(context.Background(), 42, "pass", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `post is_checking="pending_auditor"`) {
+		t.Fatalf("diverged post must WARN with the actual status, got log: %s", buf.String())
+	}
+}
+
+// TestAuditorFormAfterUpdatePostMissingIsSilent 帖子已删除时回调命中 0 行属于正常路径，不告警。
+func TestAuditorFormAfterUpdatePostMissingIsSilent(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	buf := captureStdLog(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\? ORDER BY `auditor_form`.`id` LIMIT \\?").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
+			AddRow(42, 1001, "post", "pending"))
+	mock.ExpectExec("UPDATE `auditor_form` SET `status`=\\?,`reason`=\\?,`updated_at`=\\? WHERE `id` = \\?").
+		WithArgs("reject", "", sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'reject' WHERE id = \\? AND is_checking IN \\('checking','pass'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT COALESCE\\(is_checking, ''\\) FROM `post` WHERE id = \\?").
+		WithArgs(int64(1001)).
+		WillReturnRows(sqlmock.NewRows([]string{"is_checking"}))
+
+	if err := repo.Update(context.Background(), 42, "reject", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "WARN") {
+		t.Fatalf("missing post must not WARN, got log: %s", buf.String())
+	}
+}
+
+// TestAuditorFormAfterUpdatePostPendingKeepsStatus 平台把表单重置为 pending 时，
+// 帖子没有重送流程，不能因此退回审核中（否则已发布帖子会无端消失）；
+// 状态机对 pending 不写库（平台重置由回调入口收敛，见 updatePostStatus）。
+func TestAuditorFormAfterUpdatePostPendingKeepsStatus(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\? ORDER BY `auditor_form`.`id` LIMIT \\?").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
+			AddRow(42, 1001, "post", "reject"))
+	mock.ExpectExec("UPDATE `auditor_form` SET `status`=\\?,`reason`=\\?,`updated_at`=\\? WHERE `id` = \\?").
+		WithArgs("pending", "", sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	if err := repo.Update(context.Background(), 42, "pending", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAuditorFormAfterUpdatePassBlockedForReplacedActivity 被新申请替代的旧活动即使平台改判通过
 // 也不重新上架：pass 分支的 SQL 必须带 replaced_by = 0。条件不满足时命中 0 行，活动保持原结论。
 func TestAuditorFormAfterUpdatePassBlockedForReplacedActivity(t *testing.T) {
@@ -670,7 +877,7 @@ func TestUpdateAuditorFormDoesNotWriteUploadColumns(t *testing.T) {
 	}
 }
 
-// TestFindReasonsByActivityIDsSQL 批量查原因只取拒绝状态的活动表单，返回 activity_id -> reason。
+// TestFindReasonsByActivityIDsSQL 批量查原因只取拒绝状态的表单，返回目标 id -> reason；subject 区分活动与帖子。
 func TestFindReasonsByActivityIDsSQL(t *testing.T) {
 	repo, mock := newAuditorDaoForTest(t)
 
@@ -680,7 +887,7 @@ func TestFindReasonsByActivityIDsSQL(t *testing.T) {
 			AddRow(7, "资料不全").
 			AddRow(8, ""))
 
-	reasons, err := repo.FindReasonsByActivityIDs(context.Background(), []int64{7, 8})
+	reasons, err := repo.FindReasonsBySubjectIDs(context.Background(), model.SubjectActivity, []int64{7, 8})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -702,12 +909,191 @@ func TestFindReasonsByActivityIDsSQL(t *testing.T) {
 func TestFindReasonsByActivityIDsEmpty(t *testing.T) {
 	repo, mock := newAuditorDaoForTest(t)
 
-	reasons, err := repo.FindReasonsByActivityIDs(context.Background(), nil)
+	reasons, err := repo.FindReasonsBySubjectIDs(context.Background(), model.SubjectPost, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if reasons == nil || len(reasons) != 0 {
 		t.Fatalf("expected empty non-nil map, got %+v", reasons)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAuditorFormAfterUpdatePostStatusQueryFails 帖子结论命中 0 行、又读不到帖子当前状态时，
+// 必须让整条结论回滚（返回 error 交给平台重试/对账），不能留下"表单已通过、帖子没动"的分歧。
+func TestAuditorFormAfterUpdatePostStatusQueryFails(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\? ORDER BY `auditor_form`.`id` LIMIT \\?").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "activity_id", "subject", "status"}).
+			AddRow(42, 1001, "post", "pending"))
+	mock.ExpectExec("UPDATE `auditor_form` SET `status`=\\?,`reason`=\\?,`updated_at`=\\? WHERE `id` = \\?").
+		WithArgs("pass", "", sqlmock.AnyArg(), int64(42)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'pass' WHERE id = \\? AND is_checking IN \\('checking','reject'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT COALESCE\\(is_checking, ''\\) FROM `post` WHERE id = \\?").
+		WithArgs(int64(1001)).
+		WillReturnError(errors.New("db down"))
+
+	if err := repo.Update(context.Background(), 42, "pass", ""); err == nil {
+		t.Fatalf("expected error so the whole conclusion rolls back")
+	}
+}
+
+// TestPostCheckingVisibleBindsBothParams 锁住"多返回值调用不能直接塞进 Where"：
+// Where(f()) 会把 f 返回的 []any 当成一个参数，GORM 再把它展开成 (?,?)，占位符与参数
+// 就对不上了（sqlmock 不校验占位符数量，只有真实数据库才会报错）。这里用 DryRun 直接看
+// 生成的 SQL 与参数个数。
+func TestPostCheckingVisibleBindsBothParams(t *testing.T) {
+	gdb, _ := newPostGormForTest(t)
+
+	cases := []struct{ effect, want string }{
+		{config.EffectFast, "p.is_checking != ?"},
+		{config.EffectSlow, "p.is_checking = ?"},
+	}
+	for _, tc := range cases {
+		cond, args := postCheckingVisible(tc.effect, "p", "S_viewer")
+		stmt := gdb.Session(&gorm.Session{DryRun: true}).Where(cond, args...).Find(&model.Post{}).Statement
+		sql := stmt.SQL.String()
+		if strings.Contains(sql, "(?,?)") {
+			t.Fatalf("effect=%s: 参数被当成一个切片展开成了 (?,?)，SQL=%s", tc.effect, sql)
+		}
+		if !strings.Contains(sql, tc.want+" OR p.student_id = ?") {
+			t.Fatalf("effect=%s: 条件不符合预期，SQL=%s", tc.effect, sql)
+		}
+		if len(stmt.Vars) != 2 {
+			t.Fatalf("effect=%s: 期望绑定 2 个参数，实际 %d 个", tc.effect, len(stmt.Vars))
+		}
+	}
+}
+
+// TestUpdateIfUnchangedCAS 回调落库用"回查前读到的状态"做版本：状态已被并发改写时不落库。
+func TestUpdateIfUnchangedCAS(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\?.*FOR UPDATE").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subject", "activity_id"}).
+			AddRow(42, "reject", "post", 1001))
+	mock.ExpectCommit()
+
+	applied, err := repo.UpdateIfUnchanged(context.Background(), 42, "pending", "pass", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if applied {
+		t.Fatalf("stale conclusion must not be applied when the form status changed concurrently")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestUpdateIfUnchangedAppliesWhenStatusMatches 状态与回查前一致时才写入，并经 AfterUpdate 推进帖子。
+func TestUpdateIfUnchangedAppliesWhenStatusMatches(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\?.*FOR UPDATE").
+		WithArgs(int64(42), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subject", "activity_id"}).
+			AddRow(42, "pending", "post", 1001))
+	mock.ExpectExec("UPDATE `auditor_form` SET").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE post SET is_checking = 'pass' WHERE id = \\? AND is_checking IN \\('checking','reject'\\)$").
+		WithArgs(int64(1001)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	applied, err := repo.UpdateIfUnchanged(context.Background(), 42, "pending", "pass", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !applied {
+		t.Fatalf("expected the conclusion to be applied")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAuditFilterBindsAllPlaceholders 覆盖真实 DAO 方法的"占位符个数 == 绑定参数个数"。
+// 只断言 helper 是守错层：Where(f()) 这类写法会把返回的 []any 当成一个参数、再被 GORM
+// 展开成 (?,?)，出问题的是调用点，而 sqlmock 的宽松 SQL 正则抓不到（只有真实数据库会报错）。
+// 这里用 DryRun 把 SQL 与参数都取出来，逐条比对数量，比断言 SQL 文本耐久。
+func TestAuditFilterBindsAllPlaceholders(t *testing.T) {
+	capture := func(t *testing.T) (*gorm.DB, *[]*gorm.Statement) {
+		t.Helper()
+		gdb, _ := newPostGormForTest(t)
+		var stmts []*gorm.Statement
+		if err := gdb.Callback().Query().After("gorm:query").Register("capture_stmt", func(tx *gorm.DB) {
+			stmts = append(stmts, tx.Statement)
+		}); err != nil {
+			t.Fatalf("register capture callback: %v", err)
+		}
+		return gdb.Session(&gorm.Session{DryRun: true}), &stmts
+	}
+
+	assertBinds := func(t *testing.T, name string, stmts []*gorm.Statement) {
+		t.Helper()
+		if len(stmts) == 0 {
+			t.Fatalf("%s: 没有捕获到 SQL", name)
+		}
+		for _, stmt := range stmts {
+			sql := stmt.SQL.String()
+			if n := strings.Count(sql, "?"); n != len(stmt.Vars) {
+				t.Fatalf("%s: 占位符 %d 个、绑定 %d 个，SQL=%s", name, n, len(stmt.Vars), sql)
+			}
+		}
+	}
+
+	t.Run("FindVisiblePostById", func(t *testing.T) {
+		db, stmts := capture(t)
+		pd := &PostDao{db: db, effect: config.EffectSlow, l: logger.NewLoggerSet().Post}
+		if _, err := pd.FindVisiblePostById(context.Background(), 1001, "S_viewer"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertBinds(t, "FindVisiblePostById", *stmts)
+	})
+
+	t.Run("GetUserLikedPostIds", func(t *testing.T) {
+		db, stmts := capture(t)
+		id := &InteractionDao{db: db, effect: config.EffectSlow, l: logger.NewLoggerSet().Interaction}
+		if _, err := id.GetUserLikedPostIds(context.Background(), 9, "S_viewer", 1, 10); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertBinds(t, "GetUserLikedPostIds", *stmts)
+	})
+
+	t.Run("AccessiblePostBatch", func(t *testing.T) {
+		db, stmts := capture(t)
+		fd := &FeedDao{db: db, effect: config.EffectSlow, l: logger.NewLoggerSet().Feed}
+		if _, err := fd.AccessiblePostBatch(context.Background(), "S_viewer", []int64{1001, 1002}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertBinds(t, "AccessiblePostBatch", *stmts)
+	})
+}
+
+// TestUpdateIfUnchangedMissingRowReturnsSentinel 回查不到表单行时返回独立哨兵，
+// 不要和"状态被并发改写"混成同一个 applied=false，否则日志会指向错误的原因。
+func TestUpdateIfUnchangedMissingRowReturnsSentinel(t *testing.T) {
+	repo, mock := newAuditorDaoForTest(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT \\* FROM `auditor_form` WHERE id = \\?.*FOR UPDATE").
+		WithArgs(int64(42), 1).
+		WillReturnError(gorm.ErrRecordNotFound)
+	mock.ExpectRollback()
+
+	applied, err := repo.UpdateIfUnchanged(context.Background(), 42, "pending", "pass", "")
+	if applied || !errors.Is(err, ErrAuditorFormMissing) {
+		t.Fatalf("expected missing-form sentinel, got applied=%v err=%v", applied, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

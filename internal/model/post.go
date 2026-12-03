@@ -19,7 +19,7 @@ type Post struct {
 
 	Visibility string `gorm:"type: enum('public','private');default:'public';comment:可见性;column:visibility;not null"`
 
-	IsChecking string `gorm:"type: enum('pass','reject','checking');default:'pass';comment:审核状态;column:is_checking;not null;index:idx_post_checking_created,priority:2;index:idx_post_is_checking_created,priority:1"`
+	IsChecking string `gorm:"type: enum('pass','reject','checking');default:'checking';comment:审核状态;column:is_checking;not null;index:idx_post_checking_created,priority:2;index:idx_post_is_checking_created,priority:1"`
 	LikeNum    uint   `gorm:"type:int unsigned;comment:点赞数;column:like_num;default:0"`
 	CollectNum uint   `gorm:"type:int unsigned;comment:收藏数;column:collect_num;default:0"`
 	CommentNum uint   `gorm:"type:int unsigned;comment:评论数;column:comment_num;default:0"`

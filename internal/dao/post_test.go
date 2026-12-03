@@ -2,6 +2,7 @@ package dao
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -14,7 +15,17 @@ import (
 )
 
 func newPostDaoForTest(t *testing.T) (*PostDao, sqlmock.Sqlmock) {
-	return newPostDaoWithEffectForTest(t, "")
+	return newPostDaoWithPostEffectForTest(t, "")
+}
+
+// newPostDaoWithPostEffectForTest 指定 auditor.effect.post 构造 DAO，覆盖 fast/slow 两条可见性分支。
+func newPostDaoWithPostEffectForTest(t *testing.T, effect string) (*PostDao, sqlmock.Sqlmock) {
+	t.Helper()
+
+	gdb, mock := newPostGormForTest(t)
+	cfg := &config.Conf{}
+	cfg.Auditor.Effect = config.AuditorEffect{Post: effect}
+	return NewPostDao(gdb, cfg, logger.NewLoggerSet()), mock
 }
 
 func newPostGormForTest(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
@@ -36,21 +47,31 @@ func newPostGormForTest(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
 	return gdb, mock
 }
 
-func newPostDaoWithEffectForTest(t *testing.T, effect string) (*PostDao, sqlmock.Sqlmock) {
-	t.Helper()
+// TestFindPendingAuditorPostsSQL 锁定待送审帖子的筛选契约：
+//   - 仍为 checking；
+//   - 排除已有已推送审核表单的行（帖子回调前一直 checking，否则每 5s 会把已送审项重扫一遍）；
+//   - 预加载图片——worker 依赖完整行（含图片）重建送审请求。
+func TestFindPendingAuditorPostsSQL(t *testing.T) {
+	dao, mock := newPostDaoForTest(t)
 
-	gdb, mock := newPostGormForTest(t)
-	return &PostDao{db: gdb, effect: effect, l: logger.NewLoggerSet().Post}, mock
-}
+	mock.ExpectQuery("SELECT \\* FROM `post` WHERE is_checking = \\? AND \\(NOT EXISTS \\(SELECT 1 FROM auditor_form af WHERE af.activity_id = post.id AND af.subject = \\? AND af.pushed_at IS NOT NULL\\)\\)").
+		WithArgs("checking", "post").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "student_id", "title", "introduce", "is_checking"}).
+			AddRow(1001, "S20250001", "招新", "正文", "checking"))
+	mock.ExpectQuery("SELECT \\* FROM `image` WHERE `image`.`owner_id` = \\?").
+		WithArgs(1001).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "owner_id", "owner_type", "url"}))
 
-// newPostDaoViaConfForTest 走 NewPostDao 构造，用于覆盖 effect 经 EffectMode 归一化的路径。
-func newPostDaoViaConfForTest(t *testing.T, effect string) (*PostDao, sqlmock.Sqlmock) {
-	t.Helper()
-
-	gdb, mock := newPostGormForTest(t)
-	cfg := &config.Conf{}
-	cfg.Auditor.Effect = effect
-	return NewPostDao(gdb, cfg, logger.NewLoggerSet()), mock
+	posts, err := dao.FindPendingAuditorPosts(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(posts) != 1 || posts[0].Id != 1001 {
+		t.Fatalf("expected the single checking post, got %+v", posts)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestDeletePostRemovesImages 删除帖子须在同一事务内一并清理其图片。
@@ -250,13 +271,13 @@ func TestSetVisibilityOnlyOwner(t *testing.T) {
 	})
 }
 
-// TestIsPostVisibleToSQL 可见性判定条件为"公开 或 本人发布"，并叠加默认的 slow 审核过滤：
-// effect 未配置时只放 is_checking='pass'，漏配不能把未过审帖子放出去。
+// TestIsPostVisibleToSQL 可见性判定条件为"公开 或 本人发布"，叠加默认 fast 先发后审的审核过滤：
+// 只挡 is_checking='reject'，审核中的帖子照常可见。
 func TestIsPostVisibleToSQL(t *testing.T) {
 	dao, mock := newPostDaoForTest(t)
 
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND is_checking = \\? AND \\(visibility = \\? OR student_id = \\?\\)").
-		WithArgs(int64(1001), "pass", model.PostVisibilityPublic, "S_viewer").
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND \\(\\(post.is_checking != \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\)").
+		WithArgs(int64(1001), "reject", "S_viewer", model.PostVisibilityPublic, "S_viewer").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 
 	visible, err := dao.IsPostVisibleTo(context.Background(), 1001, "S_viewer")
@@ -271,29 +292,10 @@ func TestIsPostVisibleToSQL(t *testing.T) {
 	}
 }
 
-// TestGetAllPostDefaultsToSlowEffect 未配置 effect 时帖子广场只放 is_checking='pass'：
-// 漏配 effect 不能把审核中/被驳回的帖子放出去。走 NewPostDao 构造，覆盖 EffectMode 归一化。
-func TestGetAllPostDefaultsToSlowEffect(t *testing.T) {
-	dao, mock := newPostDaoViaConfForTest(t, "")
-
-	mock.ExpectQuery("SELECT \\* FROM `post` WHERE is_checking = \\? AND visibility = \\? ORDER BY created_at DESC LIMIT \\?").
-		WithArgs("pass", model.PostVisibilityPublic, 10).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}))
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE is_checking = \\? AND visibility = \\?").
-		WithArgs("pass", model.PostVisibilityPublic).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-
-	if _, err := dao.GetAllPost(context.Background(), 1, 10); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestGetAllPostFastEffectOnlyBlocksRejected fast 先发后审：广场只挡被驳回的帖子。
-func TestGetAllPostFastEffectOnlyBlocksRejected(t *testing.T) {
-	dao, mock := newPostDaoWithEffectForTest(t, config.EffectFast)
+// TestGetAllPostKeepsCheckingVisible 帖子默认 fast 先发后审：广场只挡被驳回的帖子，
+// 审核中的帖子照常入列（活动走 auditor.effect 配置，帖子不读这个配置）。
+func TestGetAllPostKeepsCheckingVisible(t *testing.T) {
+	dao, mock := newPostDaoForTest(t)
 
 	mock.ExpectQuery("SELECT \\* FROM `post` WHERE is_checking != \\? AND visibility = \\? ORDER BY created_at DESC LIMIT \\?").
 		WithArgs("reject", model.PostVisibilityPublic, 10).
@@ -310,13 +312,33 @@ func TestGetAllPostFastEffectOnlyBlocksRejected(t *testing.T) {
 	}
 }
 
-// TestIsPostVisibleToSlowEffectAddsAuditFilter slow 模式下可见性判定须叠加审核过滤（is_checking='pass'），
-// 使历史 reject 帖不可被 id 直达、也不被互动写兜底放行。
-func TestIsPostVisibleToSlowEffectAddsAuditFilter(t *testing.T) {
-	dao, mock := newPostDaoWithEffectForTest(t, "slow")
+// TestGetAllPostSlowEffectOnlyPasses 把 auditor.effect.post 配成 slow 时回到先审后发：
+// 只有 is_checking='pass' 的帖子入列，审核中的帖子不可见。活动侧的 effect 不受影响。
+func TestGetAllPostSlowEffectOnlyPasses(t *testing.T) {
+	dao, mock := newPostDaoWithPostEffectForTest(t, config.EffectSlow)
 
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND is_checking = \\? AND \\(visibility = \\? OR student_id = \\?\\)").
-		WithArgs(int64(1001), "pass", model.PostVisibilityPublic, "S_viewer").
+	mock.ExpectQuery("SELECT \\* FROM `post` WHERE is_checking = \\? AND visibility = \\? ORDER BY created_at DESC LIMIT \\?").
+		WithArgs("pass", model.PostVisibilityPublic, 10).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE is_checking = \\? AND visibility = \\?").
+		WithArgs("pass", model.PostVisibilityPublic).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+
+	if _, err := dao.GetAllPost(context.Background(), 1, 10); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIsPostVisibleToHidesRejected 被驳回的帖子对非作者不可见（含改判下架），
+// 详情与互动写兜底用同一套判定。
+func TestIsPostVisibleToHidesRejected(t *testing.T) {
+	dao, mock := newPostDaoForTest(t)
+
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND \\(\\(post.is_checking != \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\)").
+		WithArgs(int64(1001), "reject", "S_viewer", model.PostVisibilityPublic, "S_viewer").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 
 	visible, err := dao.IsPostVisibleTo(context.Background(), 1001, "S_viewer")
@@ -324,7 +346,50 @@ func TestIsPostVisibleToSlowEffectAddsAuditFilter(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if visible {
-		t.Fatalf("rejected post must not be visible under slow effect")
+		t.Fatalf("rejected post must not be visible")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFindVisiblePostByIdSlowEffectAllowsOwner slow 先审后发下，作者本人仍能打开自己的
+// 审核中/被驳回帖子（与活动侧"本人能看到自己的审核中与被拒活动"同口径），
+// 过滤必须是 (is_checking='pass' OR student_id=viewer)，否则作者发完就看不到自己的帖子。
+func TestFindVisiblePostByIdSlowEffectAllowsOwner(t *testing.T) {
+	dao, mock := newPostDaoWithPostEffectForTest(t, config.EffectSlow)
+
+	mock.ExpectQuery("SELECT \\* FROM `post` WHERE id = \\? AND \\(\\(post.is_checking = \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\) ORDER BY `post`\\.`id` LIMIT \\?").
+		WithArgs(int64(1001), "pass", "S_owner", model.PostVisibilityPublic, "S_owner", 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "student_id", "is_checking"}).
+			AddRow(1001, "S_owner", "reject"))
+	mock.ExpectQuery("SELECT \\* FROM `image` WHERE `image`.`owner_id` = \\?").
+		WithArgs(1001).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "owner_id", "owner_type", "url"}))
+
+	post, err := dao.FindVisiblePostById(context.Background(), 1001, "S_owner")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if post.IsChecking != "reject" {
+		t.Fatalf("author must see own rejected post, got %+v", post)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFindVisiblePostByIdSlowEffectHidesOthers slow 下他人的审核中帖子对非作者不可见：
+// 豁免只作用于 student_id=viewer 的行。
+func TestFindVisiblePostByIdSlowEffectHidesOthers(t *testing.T) {
+	dao, mock := newPostDaoWithPostEffectForTest(t, config.EffectSlow)
+
+	mock.ExpectQuery("SELECT \\* FROM `post` WHERE id = \\? AND \\(\\(post.is_checking = \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\) ORDER BY `post`\\.`id` LIMIT \\?").
+		WithArgs(int64(1001), "pass", "S_stranger", model.PostVisibilityPublic, "S_stranger", 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "student_id", "is_checking"}))
+
+	if _, err := dao.FindVisiblePostById(context.Background(), 1001, "S_stranger"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("expected ErrRecordNotFound for other's pending post, got %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

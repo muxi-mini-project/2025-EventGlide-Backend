@@ -6,6 +6,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/raiki02/EG/config"
 	"github.com/raiki02/EG/internal/cache"
 	"github.com/raiki02/EG/internal/dao"
 	"github.com/raiki02/EG/internal/model"
@@ -41,7 +42,7 @@ func newInteractionRepoForTest(t *testing.T) (*InteractionRepo, *miniredis.Minir
 		t.Fatal(err)
 	}
 
-	idao := dao.NewInteractionDao(gdb, logger.NewLoggerSet())
+	idao := dao.NewInteractionDao(gdb, &config.Conf{}, logger.NewLoggerSet())
 	lfr := cache.NewLikeFavoriteRedis(rdb)
 	return NewInteractionRepo(idao, nil, nil, nil, lfr), mr, mock
 }
@@ -151,10 +152,10 @@ func TestGetUserLikedPostIdsFiltersByViewerVisibility(t *testing.T) {
 
 	joinSQL := "FROM user_post_interaction AS upi JOIN post p ON p.id = upi.post_id WHERE"
 	mock.ExpectQuery("SELECT count\\(\\*\\) "+joinSQL).
-		WithArgs(userId, "like", model.PostVisibilityPublic, viewer, "reject").
+		WithArgs(userId, "like", model.PostVisibilityPublic, viewer, "reject", viewer).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery("SELECT .* "+joinSQL).
-		WithArgs(userId, "like", model.PostVisibilityPublic, viewer, "reject", 10).
+		WithArgs(userId, "like", model.PostVisibilityPublic, viewer, "reject", viewer, 10).
 		WillReturnRows(sqlmock.NewRows([]string{"post_id"}).AddRow(1001))
 
 	got, err := r.GetUserLikedPostIds(ctx, userId, viewer, 1, 10)
@@ -178,10 +179,10 @@ func TestGetUserCollectedPostIdsFiltersByViewerVisibility(t *testing.T) {
 
 	joinSQL := "FROM user_post_interaction AS upi JOIN post p ON p.id = upi.post_id WHERE"
 	mock.ExpectQuery("SELECT count\\(\\*\\) "+joinSQL).
-		WithArgs(userId, "collect", model.PostVisibilityPublic, viewer, "reject").
+		WithArgs(userId, "collect", model.PostVisibilityPublic, viewer, "reject", viewer).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery("SELECT .* "+joinSQL).
-		WithArgs(userId, "collect", model.PostVisibilityPublic, viewer, "reject", 10).
+		WithArgs(userId, "collect", model.PostVisibilityPublic, viewer, "reject", viewer, 10).
 		WillReturnRows(sqlmock.NewRows([]string{"post_id"}).AddRow(1002))
 
 	got, err := r.GetUserCollectedPostIds(ctx, userId, viewer, 1, 10)

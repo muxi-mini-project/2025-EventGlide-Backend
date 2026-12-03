@@ -188,7 +188,11 @@ auditor:
   hookUrl: http://localhost:8080/api/v1/auditor/webhook
   apiKey: apiKey
   webhookPath: /api/v1/auditor/webhook
-  effect: slow # slow为先审后发，fast为先发后审
+  # 审核模式：slow 先审后发 / fast 先发后审；活动与帖子分别配置，缺省各按默认
+  # （活动 slow、帖子 fast）。只写一个标量（effect: slow）时只作用于活动，帖子仍是先发后审。
+  effect:
+    activity: slow
+    post: fast
   maxResubmit: 5 # 活动被驳回后允许重新送审的最大次数，<=0 时按 5 处理
 ```
 

@@ -70,11 +70,7 @@ type ActivityService struct {
 
 func NewActivityService(ad *repo.ActivityRepo, ud *repo.UserRepo, id *repo.InteractionRepo, mq mq.MQHdl, aud AuditorService, l *logger.LoggerSet, cfg *config.Conf) *ActivityService {
 	lg := l.Activity.Named("service")
-	effect := cfg.Auditor.EffectMode()
-	if effect != cfg.Auditor.Effect {
-		lg.Warn("auditor.effect 未配置或非法，活动可见性按 slow 处理",
-			zap.String("effect", cfg.Auditor.Effect))
-	}
+	effect := cfg.Auditor.ActivityMode()
 	return &ActivityService{
 		ad:          ad,
 		ud:          ud,

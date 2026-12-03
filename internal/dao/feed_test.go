@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/raiki02/EG/config"
 	"github.com/raiki02/EG/internal/model"
 	"github.com/raiki02/EG/pkg/logger"
 	"gorm.io/driver/mysql"
@@ -14,7 +15,15 @@ import (
 )
 
 func newFeedDaoForTest(t *testing.T) (*FeedDao, sqlmock.Sqlmock) {
+	return newFeedDaoWithPostEffectForTest(t, "")
+}
+
+// newFeedDaoWithPostEffectForTest 指定 effect.post 构造 DAO，覆盖 fast/slow 两种通知流可见性。
+func newFeedDaoWithPostEffectForTest(t *testing.T, postEffect string) (*FeedDao, sqlmock.Sqlmock) {
 	t.Helper()
+
+	cfg := &config.Conf{}
+	cfg.Auditor.Effect = config.AuditorEffect{Post: postEffect}
 
 	sqlDB, mock, err := sqlmock.New()
 	if err != nil {
@@ -29,7 +38,7 @@ func newFeedDaoForTest(t *testing.T) (*FeedDao, sqlmock.Sqlmock) {
 		t.Fatal(err)
 	}
 
-	return NewFeedDao(gdb, logger.NewLoggerSet()), mock
+	return NewFeedDao(gdb, cfg, logger.NewLoggerSet()), mock
 }
 
 // TestFeedListQueriesAreOrderedAscending 锁定 feed 列表查询的排序契约：
@@ -110,12 +119,12 @@ func TestFeedListQueriesAreOrderedAscending(t *testing.T) {
 }
 
 // TestAccessiblePostBatchSQL 断言帖子可访问性批量判断按 post 主键一次 IN 查询（避免逐条 COUNT 的 N+1），
-// 且过滤条件带 viewer（公开或本人帖）。
+// 且过滤条件带 viewer（公开或本人帖）与审核可见（与详情/列表同口径，本人豁免）。
 func TestAccessiblePostBatchSQL(t *testing.T) {
 	fd, mock := newFeedDaoForTest(t)
 
 	mock.ExpectQuery("SELECT `id` FROM `post` WHERE id IN \\(\\?,\\?\\)").
-		WithArgs(int64(1001), int64(1002), model.PostVisibilityPublic, "S_viewer", "reject").
+		WithArgs(int64(1001), int64(1002), model.PostVisibilityPublic, "S_viewer", "reject", "S_viewer").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1001))
 
 	accessible, err := fd.AccessiblePostBatch(context.Background(), "S_viewer", []int64{1001, 1002})
@@ -145,6 +154,27 @@ func TestAccessibleActivityBatchSQL(t *testing.T) {
 	}
 	if !accessible[2001] || accessible[2002] {
 		t.Fatalf("expected only 2001 to be accessible, got %+v", accessible)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAccessiblePostBatchSlowEffectOnlyPass 帖子配成 slow（先审后发）时，通知流只放已通过的帖子，
+// 审核中的帖子不再返回首图；作者自己的帖子仍可访问，与详情/列表同一套豁免口径。
+func TestAccessiblePostBatchSlowEffectOnlyPass(t *testing.T) {
+	fd, mock := newFeedDaoWithPostEffectForTest(t, config.EffectSlow)
+
+	mock.ExpectQuery("SELECT `id` FROM `post` WHERE id IN \\(\\?\\)").
+		WithArgs(int64(1001), model.PostVisibilityPublic, "S_viewer", "pass", "S_viewer").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	accessible, err := fd.AccessiblePostBatch(context.Background(), "S_viewer", []int64{1001})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if accessible[1001] {
+		t.Fatalf("slow 模式下审核中的帖子不得在通知流里可访问")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

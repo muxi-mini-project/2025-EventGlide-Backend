@@ -307,7 +307,11 @@ func AuditorUploadReqFromWrapper(aw *req.AuditWrapper, id int64, hookURL string)
 		if aw.CpostReq == nil {
 			return request.UploadReq{}, errors.New("auditor: post request is nil")
 		}
-		res.Author = &aw.StudentId
+		author := aw.StudentId
+		if aw.AuthorName != "" {
+			author = aw.AuthorName
+		}
+		res.Author = &author
 		*res.Tags = append(*res.Tags, "帖子")
 
 		ctt := dto.NewContents(

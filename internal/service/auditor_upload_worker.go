@@ -14,9 +14,18 @@ import (
 	"go.uber.org/zap"
 )
 
-// pendingActivitySource 抽象待送审数据的读取，便于单测注入。
+// pendingActivitySource / pendingPostSource 抽象待送审数据的读取，便于单测注入。
 type pendingActivitySource interface {
 	FindPendingAuditorActivities(ctx context.Context) ([]model.Activity, error)
+}
+
+type pendingPostSource interface {
+	FindPendingAuditorPosts(ctx context.Context) ([]model.Post, error)
+}
+
+// postAuthorSource 批量取帖子作者的展示名，送审内容里用它代替学号。
+type postAuthorSource interface {
+	GetUsersByIDs(ctx context.Context, ids []string) (map[string]*model.User, error)
 }
 
 // perRecordUploadTimeout 单条记录送审序列（取/建 form -> 占用租约 -> 上传 -> 标记）的超时预算。
@@ -26,6 +35,8 @@ const perRecordUploadTimeout = 30 * time.Second
 
 type AuditorUploadWorker struct {
 	activityRepo    pendingActivitySource
+	postRepo        pendingPostSource
+	userRepo        postAuthorSource
 	auditorService  AuditorService
 	logger          *logger.LoggerSet
 	ticker          *time.Ticker
@@ -33,9 +44,11 @@ type AuditorUploadWorker struct {
 	revokeTicker    *time.Ticker
 }
 
-func NewAuditorUploadWorker(activityRepo *repo.ActivityRepo, auditorService AuditorService, logger *logger.LoggerSet) *AuditorUploadWorker {
+func NewAuditorUploadWorker(activityRepo *repo.ActivityRepo, postRepo *repo.PostRepo, userRepo *repo.UserRepo, auditorService AuditorService, logger *logger.LoggerSet) *AuditorUploadWorker {
 	w := &AuditorUploadWorker{
 		activityRepo:    activityRepo,
+		postRepo:        postRepo,
+		userRepo:        userRepo,
 		auditorService:  auditorService,
 		logger:          logger,
 		ticker:          time.NewTicker(5 * time.Second),
@@ -52,9 +65,16 @@ func NewAuditorUploadWorker(activityRepo *repo.ActivityRepo, auditorService Audi
 
 func (w *AuditorUploadWorker) run() {
 	for range w.ticker.C {
-		// 每轮单独 recover：单条数据的 panic 不应让整个 worker 永久停摆。
+		// 活动与帖子在同一次 tick 里串行处理，各自有一份整轮预算；先跑活动，
+		// 帖子最多被推后约一个预算（见 processPendingAuditorActivities/Posts 里的 ctx 检查），
+		// 不会因为活动积压而无限期饿死。要真正并行需要拆成两个 goroutine，留到 worker
+		// 生命周期改造时再做。
+		// 每个队列单独 recover：单条数据的 panic 不应让整个 worker 永久停摆。
 		safe.Run(w.logger.Auditor, "auditor-worker.activities", func() {
 			w.processWithTimeout(w.processPendingAuditorActivities)
+		})
+		safe.Run(w.logger.Auditor, "auditor-worker.posts", func() {
+			w.processWithTimeout(w.processPendingAuditorPosts)
 		})
 	}
 }
@@ -79,10 +99,13 @@ func (w *AuditorUploadWorker) runRevoke() {
 	}
 }
 
-// revoke 整轮超时给到 5 分钟：单批 revokeBatchSize 条、条间有限流，
+// revoke 两个撤销任务各用一份预算：过期活动是无界游标循环，一轮就可能吃掉整轮预算，
+// 共用同一个 ctx 会让孤儿帖子永远拿不到执行机会。
+// 整轮超时给到 5 分钟：单批 revokeBatchSize 条、条间有限流，
 // 既要覆盖一批慢请求，又不能无限期占用 goroutine。
 func (w *AuditorUploadWorker) revoke() {
 	w.processWithTimeoutFor(5*time.Minute, w.auditorService.RevokeExpiredForms)
+	w.processWithTimeoutFor(5*time.Minute, w.auditorService.RevokeOrphanPostForms)
 }
 
 func (w *AuditorUploadWorker) processWithTimeout(fn func(context.Context)) {
@@ -102,7 +125,15 @@ func (w *AuditorUploadWorker) processPendingAuditorActivities(ctx context.Contex
 		return
 	}
 
-	for _, act := range acts {
+	for i, act := range acts {
+		// 整轮预算用尽就不再启动新记录：单条记录各有自己的 ctx（避免共用 tick ctx 造成
+		// 后续记录全超时），但一轮无界地跑下去会把同 tick 的帖子送审一直往后挤。
+		// 没来得及处理的记录仍是 checking/未推送，下个 tick 会被重新捞出。
+		if ctx.Err() != nil {
+			w.logger.Auditor.Warn("Auditor upload round budget exhausted, remaining activities deferred",
+				zap.Int("processed", i), zap.Int("total", len(acts)))
+			return
+		}
 		// 历史活动可能没有申请表（早期 activeForm 非必填）。空表单仍送审，
 		// 但显式告警，避免与正常带表活动混在同一句成功日志里。
 		if act.ActiveForm == "" {
@@ -117,8 +148,63 @@ func (w *AuditorUploadWorker) processPendingAuditorActivities(ctx context.Contex
 	}
 }
 
+func (w *AuditorUploadWorker) processPendingAuditorPosts(ctx context.Context) {
+	posts, err := w.postRepo.FindPendingAuditorPosts(ctx)
+	if err != nil {
+		w.logger.Auditor.Error("Failed to find pending auditor posts", zap.Error(err))
+		return
+	}
+
+	names := w.postAuthorNames(ctx, posts)
+	for i, post := range posts {
+		// 与活动同规则：整轮预算用尽就停下，剩下的下个 tick 继续，避免帖子队列
+		// 把整轮时间吃光、也避免这一轮无界地跑下去。
+		if ctx.Err() != nil {
+			w.logger.Auditor.Warn("Auditor upload round budget exhausted, remaining posts deferred",
+				zap.Int("processed", i), zap.Int("total", len(posts)))
+			return
+		}
+		aw := &req.AuditWrapper{
+			Subject:    SubjectPost,
+			StudentId:  post.StudentID,
+			AuthorName: names[post.StudentID],
+			CpostReq:   converter.PostToAuditReq(&post),
+		}
+		w.uploadPendingForm(post.Id, "", SubjectPost, aw, zap.Int64("postId", post.Id))
+	}
+}
+
+// postAuthorNames 批量取帖子作者的展示名（送审内容里展示昵称而不是学号）。
+// 查不到或查库失败时返回空 map，转换层会退回学号，不阻断送审。
+func (w *AuditorUploadWorker) postAuthorNames(ctx context.Context, posts []model.Post) map[string]string {
+	if w.userRepo == nil || len(posts) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(posts))
+	seen := make(map[string]struct{}, len(posts))
+	for _, post := range posts {
+		if _, ok := seen[post.StudentID]; ok {
+			continue
+		}
+		seen[post.StudentID] = struct{}{}
+		ids = append(ids, post.StudentID)
+	}
+	users, err := w.userRepo.GetUsersByIDs(ctx, ids)
+	if err != nil {
+		w.logger.Auditor.Warn("Failed to load post authors for audit upload, fallback to student id", zap.Error(err))
+		return nil
+	}
+	names := make(map[string]string, len(users))
+	for id, user := range users {
+		if user != nil {
+			names[id] = user.Name
+		}
+	}
+	return names
+}
+
 // uploadPendingForm 对单条待送审记录执行「取/建 form -> 占用租约 -> 上传 -> 标记」的幂等序列。
-// idField 用于日志字段区分（actId）。
+// idField 用于日志字段区分（actId / postId）。
 func (w *AuditorUploadWorker) uploadPendingForm(id int64, formUrl, subject string, aw *req.AuditWrapper, idField zap.Field) {
 	// 每条记录独立超时，与整轮 tick 的 ctx 解耦：单条挂死的上传不应拖垮同 tick 后续记录。
 	ctx, cancel := context.WithTimeout(context.Background(), perRecordUploadTimeout)

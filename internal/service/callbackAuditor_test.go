@@ -409,9 +409,10 @@ func TestCallbackResetUnconfirmedReturnsError(t *testing.T) {
 	}
 }
 
-// TestCallbackPostSkipsPlatformConfirm 帖子已不审核，其表单也不在对账范围内，
-// 回调保持直接写库、不引入平台回查；否则平台条目缺失会让帖子回调永久停在 pending。
-func TestCallbackPostSkipsPlatformConfirm(t *testing.T) {
+// TestCallbackPostConfirmsPlatformStatus 帖子回调同样先回查平台再落库：
+// 帖子允许 pass -> reject 下架，若直接采信回调，迟到/重试的旧 reject 会把平台已改判通过的
+// 帖子静默下架，而帖子没有重送流程，只能人工改库。
+func TestCallbackPostConfirmsPlatformStatus(t *testing.T) {
 	repo := &fakeAuditorRepo{byID: &model.AuditorForm{
 		Id: 42, ActivityId: 7, Subject: model.SubjectPost, Status: model.StancePending,
 	}}
@@ -421,11 +422,48 @@ func TestCallbackPostSkipsPlatformConfirm(t *testing.T) {
 	if err := svc.UpdateStatus(context.Background(), 42, "通过", ""); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if aud.queryCnt != 0 {
-		t.Fatalf("post callback must not query platform, got %d", aud.queryCnt)
+	if aud.queryCnt != 1 {
+		t.Fatalf("post callback must query platform once, got %d", aud.queryCnt)
 	}
 	if repo.updatedTo != model.StancePass {
-		t.Fatalf("post callback should be written directly, got %q", repo.updatedTo)
+		t.Fatalf("post callback should be written from platform status, got %q", repo.updatedTo)
+	}
+}
+
+// TestCallbackPostAlignsToPlatform 回调说驳回、平台当前是通过时以平台为准：
+// 既不能下架帖子，也不能把带驳回原因的结论写进库。
+func TestCallbackPostAlignsToPlatform(t *testing.T) {
+	repo := &fakeAuditorRepo{byID: &model.AuditorForm{
+		Id: 42, ActivityId: 7, Subject: model.SubjectPost, Status: model.StancePending,
+	}}
+	aud := &stubAuditorSvc{status: model.StancePass}
+	svc := newCallbackAuditorWithAudForTest(repo, aud)
+
+	if err := svc.UpdateStatus(context.Background(), 42, "不通过", "含敏感内容"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if repo.updatedTo != model.StancePass {
+		t.Fatalf("status should align to platform, got %q", repo.updatedTo)
+	}
+	if repo.updatedReason != "" {
+		t.Fatalf("reason must be dropped when aligned to a pass status, got %q", repo.updatedReason)
+	}
+}
+
+// TestCallbackPostUnconfirmedReturnsError 回查失败时不写库，返回 error 让平台重试：
+// 帖子没有重送流程，park 成 pending 后不会被对账选中，反而会让表单永久停在 pending。
+func TestCallbackPostUnconfirmedReturnsError(t *testing.T) {
+	repo := &fakeAuditorRepo{byID: &model.AuditorForm{
+		Id: 42, ActivityId: 7, Subject: model.SubjectPost, Status: model.StancePending,
+	}}
+	aud := &stubAuditorSvc{err: errors.New("platform down")}
+	svc := newCallbackAuditorWithAudForTest(repo, aud)
+
+	if err := svc.UpdateStatus(context.Background(), 42, "通过", ""); err == nil {
+		t.Fatalf("expected error when platform status cannot be confirmed")
+	}
+	if repo.updatedTo != "" || repo.parkCnt != 0 {
+		t.Fatalf("unconfirmed post callback must not write or park, got status=%q park=%d", repo.updatedTo, repo.parkCnt)
 	}
 }
 
@@ -465,5 +503,45 @@ func TestCallbackFormMissingIsIdempotent(t *testing.T) {
 	}
 	if repo.updatedTo != "" || repo.parkCnt != 0 {
 		t.Fatalf("missing form must not write status, got update=%q park=%d", repo.updatedTo, repo.parkCnt)
+	}
+}
+
+// TestCallbackPostResetWhileCheckingWaits 平台把帖子表单重置为待审、帖子本身仍在审核中时，
+// 不动本地状态也不写库：等平台结论，对账会按 checking 继续回查。
+func TestCallbackPostResetWhileCheckingWaits(t *testing.T) {
+	repo := &fakeAuditorRepo{
+		postChecking: true,
+		byID: &model.AuditorForm{
+			Id: 42, ActivityId: 1001, Subject: model.SubjectPost, Status: model.StancePending,
+		},
+	}
+	aud := &stubAuditorSvc{status: model.StancePending}
+	svc := newCallbackAuditorWithAudForTest(repo, aud)
+
+	if err := svc.UpdateStatus(context.Background(), 42, "未审核", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if repo.updatedTo != "" || repo.revokedForm(42) != nil {
+		t.Fatalf("pending callback while post under audit must be a no-op, got status=%q revoked=%v", repo.updatedTo, repo.revokedForm(42))
+	}
+}
+
+// TestCallbackPostResetClosesConcluded 平台把已出结论的帖子表单重置为待审时，本地不去追这条
+// 平台条目（帖子没有重送流程），直接把表单收敛为已关闭，否则它会停在终态、任何扫描都不再选中。
+func TestCallbackPostResetClosesConcluded(t *testing.T) {
+	repo := &fakeAuditorRepo{byID: &model.AuditorForm{
+		Id: 42, ActivityId: 1001, Subject: model.SubjectPost, Status: model.StancePass,
+	}}
+	aud := &stubAuditorSvc{status: model.StancePending}
+	svc := newCallbackAuditorWithAudForTest(repo, aud)
+
+	if err := svc.UpdateStatus(context.Background(), 42, "未审核", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if repo.revokedForm(42) == nil {
+		t.Fatalf("reset callback for a concluded post must close the local form")
+	}
+	if repo.updatedTo != "" {
+		t.Fatalf("reset callback must not rewrite the form status, got %q", repo.updatedTo)
 	}
 }

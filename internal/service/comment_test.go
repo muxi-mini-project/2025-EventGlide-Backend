@@ -62,10 +62,10 @@ func newCommentServiceWithEffectForTest(t *testing.T, effect string) (*CommentSe
 	ud := repo.NewUserRepo(dao.NewUserDao(gdb, ls), nil)
 	lfr := cache.NewLikeFavoriteRedis(rdb)
 	cfg := &config.Conf{}
-	cfg.Auditor.Effect = effect
+	cfg.Auditor.Effect = config.AuditorEffect{Activity: effect, Post: effect}
 	ar := repo.NewActivityRepo(dao.NewActDao(gdb, cfg, ls), cache.NewCache(rdb))
 	pr := repo.NewPostRepo(dao.NewPostDao(gdb, cfg, ls), cache.NewCache(rdb), ls)
-	ir := repo.NewInteractionRepo(dao.NewInteractionDao(gdb, ls), nil, ar, pr, lfr)
+	ir := repo.NewInteractionRepo(dao.NewInteractionDao(gdb, cfg, ls), nil, ar, pr, lfr)
 	sg := NewSubjectGetter(ar, pr, cd, cfg)
 	testMQ := mq.NewMQ(rdb)
 	svc := NewCommentService(cd, ud, ir, testMQ, sg, ls)
@@ -665,8 +665,8 @@ func TestCreateCommentOnPrivateOthersPostRejected(t *testing.T) {
 		WithArgs(postID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "owner_id", "owner_type", "url"}))
 	// 可见性判定：userB 非作者，命中 0 行
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND is_checking != \\? AND \\(visibility = \\? OR student_id = \\?\\)").
-		WithArgs(postID, "reject", model.PostVisibilityPublic, userB).
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND \\(\\(post.is_checking != \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\)").
+		WithArgs(postID, "reject", userB, model.PostVisibilityPublic, userB).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 
 	cmt := &model.Comment{
@@ -695,8 +695,8 @@ func TestLoadCommentsOnPrivateOthersPostEmpty(t *testing.T) {
 		WithArgs(postID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "student_id", "parent_id", "subject"}).
 			AddRow(1, userA, postID, model.SubjectPost))
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND is_checking != \\? AND \\(visibility = \\? OR student_id = \\?\\)").
-		WithArgs(postID, "reject", model.PostVisibilityPublic, userB).
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND \\(\\(post.is_checking != \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\)").
+		WithArgs(postID, "reject", userB, model.PostVisibilityPublic, userB).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 
 	cmts, err := cs.LoadComments(ctx, postID, userB)

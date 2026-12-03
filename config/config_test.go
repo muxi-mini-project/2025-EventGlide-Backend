@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -101,8 +102,8 @@ piiKey: "test-pii-key"
 	}
 
 	var c Conf
-	if err := v.Unmarshal(&c); err != nil {
-		t.Fatalf("Unmarshal error: %v", err)
+	if err := decodeConf(v, &c); err != nil {
+		t.Fatalf("decodeConf error: %v", err)
 	}
 
 	if c.Mysql.DSN != "user:pass@tcp(127.0.0.1:3306)/eg?charset=utf8mb4" {
@@ -120,8 +121,12 @@ piiKey: "test-pii-key"
 	if c.JWT.Key != "jwt-secret" || c.JWT.Ttl != 259200 {
 		t.Fatalf("jwt = %q/%d", c.JWT.Key, c.JWT.Ttl)
 	}
-	if c.Auditor.Effect != "slow" {
-		t.Fatalf("auditor.effect = %q", c.Auditor.Effect)
+	// 标量 effect 只作用于活动，帖子继续按自己的子项解析（未配置 → 默认 fast）。
+	if c.Auditor.Effect.Activity != "slow" || c.Auditor.Effect.Post != "" {
+		t.Fatalf("auditor.effect = %+v", c.Auditor.Effect)
+	}
+	if got := c.Auditor.PostMode(); got != EffectFast {
+		t.Fatalf("PostMode() = %q, want %q（标量不改变帖子策略）", got, EffectFast)
 	}
 	if c.ShenlongConf.Interval != 67 || c.ShenlongConf.Retry != 3 {
 		t.Fatalf("shenlong = %d/%d", c.ShenlongConf.Interval, c.ShenlongConf.Retry)
@@ -131,7 +136,8 @@ piiKey: "test-pii-key"
 	}
 }
 
-func TestEffectMode(t *testing.T) {
+// TestActivityMode 活动只认显式 fast，其余一律 fail-closed 按 slow。
+func TestActivityMode(t *testing.T) {
 	cases := []struct {
 		name   string
 		effect string
@@ -146,8 +152,73 @@ func TestEffectMode(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := (AuditorConf{Effect: tc.effect}).EffectMode(); got != tc.want {
-				t.Fatalf("EffectMode(effect=%q) = %q, want %q", tc.effect, got, tc.want)
+			got := (AuditorConf{Effect: AuditorEffect{Activity: tc.effect}}).ActivityMode()
+			if got != tc.want {
+				t.Fatalf("ActivityMode(activity=%q) = %q, want %q", tc.effect, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPostMode 帖子默认先发后审（fast），只有显式 slow 才改成先审后发；
+// 非法值同样回退到默认 fast，不会把配错的值当成 slow 或反过来。
+func TestPostMode(t *testing.T) {
+	cases := []struct {
+		name   string
+		effect string
+		want   string
+	}{
+		{name: "fast", effect: EffectFast, want: EffectFast},
+		{name: "slow", effect: EffectSlow, want: EffectSlow},
+		{name: "未配置", effect: "", want: EffectFast},
+		{name: "大小写不匹配", effect: "Slow", want: EffectFast},
+		{name: "非法值", effect: "unknown", want: EffectFast},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (AuditorConf{Effect: AuditorEffect{Post: tc.effect}}).PostMode()
+			if got != tc.want {
+				t.Fatalf("PostMode(post=%q) = %q, want %q", tc.effect, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDecodeConfEffect 覆盖 auditor.effect 的两种写法：
+// 标量表示活动与帖子共用同一个值，映射表示分开配置，缺省子项各按默认。
+func TestDecodeConfEffect(t *testing.T) {
+	cases := []struct {
+		name         string
+		content      string
+		wantActivity string
+		wantPost     string
+	}{
+		{name: "标量 fast 只作用于活动", content: "auditor:\n  effect: fast\n", wantActivity: EffectFast, wantPost: EffectFast},
+		{name: "标量 slow 不影响帖子", content: "auditor:\n  effect: slow\n", wantActivity: EffectSlow, wantPost: EffectFast},
+		{name: "映射分开配置", content: "auditor:\n  effect:\n    activity: slow\n    post: fast\n", wantActivity: EffectSlow, wantPost: EffectFast},
+		{name: "映射只配帖子", content: "auditor:\n  effect:\n    post: slow\n", wantActivity: EffectSlow, wantPost: EffectSlow},
+		{name: "映射只配活动", content: "auditor:\n  effect:\n    activity: fast\n", wantActivity: EffectFast, wantPost: EffectFast},
+		{name: "非字符串标量按非法值回退默认", content: "auditor:\n  effect: 1\n", wantActivity: EffectSlow, wantPost: EffectFast},
+		{name: "未配置", content: "auditor:\n  hookUrl: \"http://localhost\"\n", wantActivity: EffectSlow, wantPost: EffectFast},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := viper.New()
+			v.SetConfigType("yaml")
+			if err := v.ReadConfig(bytes.NewBufferString(tc.content)); err != nil {
+				t.Fatalf("ReadConfig error: %v", err)
+			}
+			var c Conf
+			if err := decodeConf(v, &c); err != nil {
+				t.Fatalf("decodeConf error: %v", err)
+			}
+			if got := c.Auditor.ActivityMode(); got != tc.wantActivity {
+				t.Fatalf("ActivityMode() = %q, want %q", got, tc.wantActivity)
+			}
+			if got := c.Auditor.PostMode(); got != tc.wantPost {
+				t.Fatalf("PostMode() = %q, want %q", got, tc.wantPost)
 			}
 		})
 	}
@@ -160,5 +231,51 @@ func TestUnmarshalConfRejectsNonYAML(t *testing.T) {
 		t.Fatal("expected error for invalid yaml")
 	} else if !strings.Contains(err.Error(), "yaml") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestConfExampleParses conf-example.yaml 必须能被真实解析，且活动/帖子的审核模式符合预期。
+// 这个用例挡住"示例文件与代码默认值/字段结构脱节"这类事故（配置错一次，线上就按错的策略跑）。
+func TestConfExampleParses(t *testing.T) {
+	raw, err := os.ReadFile("conf-example.yaml")
+	if err != nil {
+		t.Fatalf("read conf-example.yaml: %v", err)
+	}
+
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewBuffer(raw)); err != nil {
+		t.Fatalf("ReadConfig error: %v", err)
+	}
+
+	var c Conf
+	if err := decodeConf(v, &c); err != nil {
+		t.Fatalf("decodeConf error: %v", err)
+	}
+	if got := c.Auditor.ActivityMode(); got != EffectSlow {
+		t.Fatalf("conf-example 活动模式 = %q, want %q", got, EffectSlow)
+	}
+	if got := c.Auditor.PostMode(); got != EffectFast {
+		t.Fatalf("conf-example 帖子模式 = %q, want %q", got, EffectFast)
+	}
+}
+
+// TestDecodeConfKeepsWeakSliceHook viper 默认会把 "1,2" 弱转成任意切片类型；
+// 自定义 effect 钩子后必须保留这个行为，否则 []int 字段会解析失败。
+func TestDecodeConfKeepsWeakSliceHook(t *testing.T) {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewBufferString("ports: 1,2\n")); err != nil {
+		t.Fatalf("ReadConfig error: %v", err)
+	}
+
+	var out struct {
+		Ports []int `mapstructure:"ports"`
+	}
+	if err := decodeConf(v, &out); err != nil {
+		t.Fatalf("decodeConf error: %v", err)
+	}
+	if len(out.Ports) != 2 || out.Ports[0] != 1 || out.Ports[1] != 2 {
+		t.Fatalf("ports = %v, want [1 2]", out.Ports)
 	}
 }

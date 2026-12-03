@@ -51,7 +51,7 @@ type ActDao struct {
 func NewActDao(db *gorm.DB, cfg *config.Conf, l *logger.LoggerSet) *ActDao {
 	return &ActDao{
 		db:     db,
-		effect: cfg.Auditor.EffectMode(),
+		effect: cfg.Auditor.ActivityMode(),
 		l:      l.Activity.Named("dao"),
 	}
 }

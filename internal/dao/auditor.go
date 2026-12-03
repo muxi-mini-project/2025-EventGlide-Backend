@@ -16,13 +16,17 @@ import (
 type AuditorRepository interface {
 	Insert(c context.Context, activityId int64, formUrl string, sub string) (*model.AuditorForm, error)
 	Update(c context.Context, formId int64, status string, reason string) error
-	FindReasonsByActivityIDs(c context.Context, ids []int64) (map[int64]string, error)
+	UpdateIfUnchanged(c context.Context, formId int64, expected, status, reason string) (bool, error)
+	FindReasonsBySubjectIDs(c context.Context, subject string, ids []int64) (map[int64]string, error)
 	FindByActivity(c context.Context, activityId int64, sub string) (model.AuditorForm, error)
 	MarkPushed(c context.Context, formId int64, pushedAt time.Time) error
+	ResetPushed(c context.Context, formId int64) (bool, error)
+	PostIsChecking(c context.Context, postId int64) (bool, error)
 	ClaimForUpload(c context.Context, formId int64, now, leaseUntil time.Time) (bool, error)
 	ReleaseClaim(c context.Context, formId int64, leaseUntil time.Time) error
 	FindPushedPending(c context.Context, afterID int64, limit int) ([]model.AuditorForm, error)
 	FindExpiredPushedPending(c context.Context, afterID int64, limit int) ([]model.AuditorForm, error)
+	FindOrphanPendingPostForms(c context.Context, afterID int64, limit int) ([]model.AuditorForm, error)
 	MarkRevoked(c context.Context, formId int64, revokedAt time.Time) error
 	UpdateIfPending(c context.Context, formId int64, status string) error
 	ParkAsPending(c context.Context, formId int64, observedStatus string) error
@@ -55,6 +59,52 @@ func (a *AuditorRepo) Insert(c context.Context, activityId int64, formUrl string
 	return &form, nil
 }
 
+// UpdateIfUnchanged 以"回查平台前读到的状态"为版本做比较并交换：只有表单当前状态仍为
+// expected 时才写入新结论。用于回调入口"先回查平台、再落库"的路径，避免并发下迟到的
+// 旧回调覆盖更新的结论（例如把刚被驳回的帖子重新发布）。
+// 返回 false 表示有别的写入已经改过这行，本次结论视为过期、不再应用。
+// 事务内加行锁读取，写库仍走 Save 以触发 AfterUpdate 同步目标。
+func (a *AuditorRepo) UpdateIfUnchanged(c context.Context, formId int64, expected, status, reason string) (bool, error) {
+	var applied bool
+	err := a.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		var form model.AuditorForm
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", formId).First(&form).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// 与"状态被并发改写"区分开：这里没有可写的行，交由调用方按幂等成功处理。
+				return ErrAuditorFormMissing
+			}
+			a.l.Error("auditor form not found on conditional update", zap.Error(err), zap.Int64("formId", formId))
+			return err
+		}
+		if form.Status != expected {
+			return nil
+		}
+		form.Status = status
+		if status == model.StanceReject {
+			if reason != "" {
+				form.Reason = reason
+			}
+		} else {
+			form.Reason = ""
+		}
+		if err := tx.Save(&form).Error; err != nil {
+			a.l.Error("failed to update auditor form conditionally", zap.Error(err), zap.Int64("formId", formId))
+			return err
+		}
+		applied = true
+		return nil
+	})
+	return applied, err
+}
+
+// ErrAuditorFormMissing 表示按 id 回查不到表单行：平台回调指向了已被清理的本地行。
+var ErrAuditorFormMissing = errors.New("auditor form missing")
+
+// Update 无条件写入回调结论，读行与写库之间没有锁。
+// 只用于活动路径：活动侧有"回查平台 + 本地已一致即跳过"兜着，且没有帖子那种
+// "改判通过即重新发布"的可见性后果。帖子的回调必须走 UpdateIfUnchanged（比较并交换），
+// 否则并发下迟到的旧结论会覆盖更新的结论。
 func (a *AuditorRepo) Update(c context.Context, formId int64, status string, reason string) error {
 	var form model.AuditorForm
 	if err := a.db.WithContext(c).Model(&model.AuditorForm{}).Where("id = ?", formId).First(&form).Error; err != nil {
@@ -100,9 +150,9 @@ func (a *AuditorRepo) Update(c context.Context, formId int64, status string, rea
 	return nil
 }
 
-// FindReasonsByActivityIDs 批量返回活动的审核原因（activity_id -> reason，空串也返回），
-// 供列表接口一次取全，避免逐条查询。ids 为空时不发 SQL。
-func (a *AuditorRepo) FindReasonsByActivityIDs(c context.Context, ids []int64) (map[int64]string, error) {
+// FindReasonsBySubjectIDs 批量返回审核原因（目标 id -> reason，空串也返回），
+// subject 区分活动与帖子，供列表接口一次取全，避免逐条查询。ids 为空时不发 SQL。
+func (a *AuditorRepo) FindReasonsBySubjectIDs(c context.Context, subject string, ids []int64) (map[int64]string, error) {
 	reasons := make(map[int64]string, len(ids))
 	if len(ids) == 0 {
 		return reasons, nil
@@ -111,7 +161,7 @@ func (a *AuditorRepo) FindReasonsByActivityIDs(c context.Context, ids []int64) (
 	var forms []model.AuditorForm
 	if err := a.db.WithContext(c).
 		Select("activity_id", "reason").
-		Where("subject = ? AND status = ? AND activity_id IN ?", model.SubjectActivity, model.StanceReject, ids).
+		Where("subject = ? AND status = ? AND activity_id IN ?", subject, model.StanceReject, ids).
 		Find(&forms).Error; err != nil {
 		a.l.Error("failed to find auditor reasons", zap.Error(err))
 		return nil, err
@@ -155,16 +205,47 @@ func (a *AuditorRepo) MarkPushed(c context.Context, formId int64, pushedAt time.
 }
 
 // ClaimForUpload 以条件更新原子占用一条未推送表单的上传权（租约）。
-// 抢占条件：未推送、且无人持有或租约已过期。返回是否获得占用。
+// 抢占条件：未推送、未被撤销、且无人持有或租约已过期。返回是否获得占用。
+// 必须排除已撤销：帖子删除后孤儿撤销会把还没推送的表单标成 revoked_at，
+// 此时仍在跑旧列表的 worker 若还能 claim，就会把已删内容重新推上平台，
+// 而之后没有任何扫描会再选中这行（对账要求帖子存在，孤儿扫描要求 revoked_at 为空）。
 func (a *AuditorRepo) ClaimForUpload(c context.Context, formId int64, now, leaseUntil time.Time) (bool, error) {
 	res := a.db.WithContext(c).Model(&model.AuditorForm{}).
-		Where("id = ? AND pushed_at IS NULL AND (claimed_at IS NULL OR claimed_at <= ?)", formId, now).
+		Where("id = ? AND pushed_at IS NULL AND revoked_at IS NULL AND (claimed_at IS NULL OR claimed_at <= ?)", formId, now).
 		Update("claimed_at", leaseUntil)
 	if res.Error != nil {
 		a.l.Error("failed to claim auditor form for upload", zap.Error(res.Error), zap.Int64("formId", formId))
 		return false, res.Error
 	}
 	return res.RowsAffected > 0, nil
+}
+
+// ResetPushed 清掉已推送标记，让该表单重新进入待送审队列（平台条目丢失后的自愈路径）。
+// 返回 false 表示没有重新排队：表单已出结论/已被撤销，或目标帖子已不在 checking
+// （送审 worker 只扫 checking，清掉 pushed_at 后不会被任何人重新捞出，不能谎报已重推）。
+// 上传请求带的是同一个 form.Id，平台若已有条目会返回"已存在"，由 UploadForm 回查收敛，
+// 故重推是幂等的；对账十分钟一轮，重推频率天然受限。
+func (a *AuditorRepo) ResetPushed(c context.Context, formId int64) (bool, error) {
+	res := a.db.WithContext(c).Model(&model.AuditorForm{}).
+		Where("id = ? AND status = ? AND revoked_at IS NULL", formId, "pending").
+		Where("EXISTS (SELECT 1 FROM post p WHERE p.id = auditor_form.activity_id AND p.is_checking = ?)", "checking").
+		UpdateColumn("pushed_at", nil)
+	if res.Error != nil {
+		a.l.Error("failed to reset auditor form pushed flag", zap.Error(res.Error), zap.Int64("formId", formId))
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
+// PostIsChecking 回查帖子是否仍处于审核中；帖子不存在或已出结论都返回 false。
+// 用于判断"平台把表单重置为待审"时该重推还是该关闭：只有仍在审核中的帖子才有人会重推。
+func (a *AuditorRepo) PostIsChecking(c context.Context, postId int64) (bool, error) {
+	var state string
+	err := a.db.WithContext(c).Model(&model.Post{}).Select("COALESCE(is_checking, '')").Where("id = ?", postId).Scan(&state).Error
+	if err != nil {
+		return false, err
+	}
+	return state == "checking", nil
 }
 
 // ReleaseClaim 释放占用，仅当占用值仍为本次持有的租约值时生效，
@@ -179,23 +260,45 @@ func (a *AuditorRepo) ReleaseClaim(c context.Context, formId int64, leaseUntil t
 	return nil
 }
 
-// FindPushedPending 按 id 游标分批返回"已推送但平台仍未给结论"的活动表单，
+// FindPushedPending 按 id 游标分批返回"已推送但平台仍未给结论"的表单，
 // 供定时对账分批回查（回调可能丢失，导致表单永久停在 pending）。
 // 以 id 升序、取 id > afterID 的前 limit 条；调用方处理完后推进游标，取完回绕。
-// 排除帖子表单：帖子已不审核，其历史表单在平台上可能已不存在，
-// 继续回查只会每轮刷告警且永远不收敛。
-// 同时排除所属活动已过期的表单：这类活动在所有列表都不可见，结论对用户没有意义。
-// 也排除已被过期撤销任务标记的表单：它们已不需要结论，继续回查只会重复告警。
+// 只取目标仍可能需要结论的表单：活动已过期的不取（在所有列表都不可见，结论没有意义），
+// 帖子只取仍在 checking 的。
+// 不纳入"帖子已 pass、表单仍 pending"的遗留行（只可能来自"帖子免审核"时期）：那批行
+// 是每次部署都会追溯审核存量公开内容，且平台不结论时会变成永久轮询；要处理应作为一次性
+// 运维动作显式做，而不是让对账在部署瞬间改变已发布内容的可见性。
+// 也排除已被撤销任务标记的表单：它们已不需要结论，继续回查只会重复告警。
 func (a *AuditorRepo) FindPushedPending(c context.Context, afterID int64, limit int) ([]model.AuditorForm, error) {
 	var forms []model.AuditorForm
 	err := a.db.WithContext(c).
-		Where("pushed_at IS NOT NULL AND status = ? AND subject <> ? AND revoked_at IS NULL AND id > ?", "pending", model.SubjectPost, afterID).
-		Where("EXISTS (SELECT 1 FROM activity a WHERE a.id = auditor_form.activity_id AND a.end_time > ?)", time.Now()).
+		Where("pushed_at IS NOT NULL AND status = ? AND revoked_at IS NULL AND id > ?", "pending", afterID).
+		Where("(subject = ? AND EXISTS (SELECT 1 FROM activity a WHERE a.id = auditor_form.activity_id AND a.end_time > ?)) OR (subject = ? AND EXISTS (SELECT 1 FROM post p WHERE p.id = auditor_form.activity_id AND p.is_checking = ?))",
+			model.SubjectActivity, time.Now(), model.SubjectPost, "checking").
 		Order("id ASC").
 		Limit(limit).
 		Find(&forms).Error
 	if err != nil {
 		a.l.Error("failed to find pushed pending auditor forms", zap.Error(err))
+		return nil, err
+	}
+	return forms, nil
+}
+
+// FindOrphanPendingPostForms 按 id 游标分批捞出"帖子已不存在、平台仍停在 pending"的帖子审核表单（孤儿）。
+// 帖子为硬删除，故 subject='post' 且 post 表无对应 id 精确等价于"帖子已被删"，
+// 用作待撤销队列，无需额外状态列。
+// 只取 pending：已出结论的表单在平台上保留审核记录，删除帖子不应连记录一并抹掉。
+func (a *AuditorRepo) FindOrphanPendingPostForms(c context.Context, afterID int64, limit int) ([]model.AuditorForm, error) {
+	var forms []model.AuditorForm
+	err := a.db.WithContext(c).
+		Where("subject = ? AND status = ? AND revoked_at IS NULL AND id > ?", model.SubjectPost, "pending", afterID).
+		Where("NOT EXISTS (SELECT 1 FROM post p WHERE p.id = auditor_form.activity_id)").
+		Order("id ASC").
+		Limit(limit).
+		Find(&forms).Error
+	if err != nil {
+		a.l.Error("failed to find orphan pending post auditor forms", zap.Error(err))
 		return nil, err
 	}
 	return forms, nil

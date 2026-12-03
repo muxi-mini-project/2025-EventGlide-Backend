@@ -48,6 +48,14 @@ jobs:
             exit 1
           fi
 
+      - name: Check wire_gen.go is up to date
+        run: |
+          go run github.com/google/wire/cmd/wire
+          if ! git diff --exit-code wire_gen.go; then
+            echo "wire_gen.go 与 wire 生成结果不一致，请本地执行 go run github.com/google/wire/cmd/wire 后提交。" >&2
+            exit 1
+          fi
+
       - name: Build
         run: go build -v ./...
 

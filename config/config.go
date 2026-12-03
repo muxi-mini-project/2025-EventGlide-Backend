@@ -6,10 +6,12 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/joho/godotenv"
 
 	"github.com/nacos-group/nacos-sdk-go/clients"
@@ -58,12 +60,27 @@ type ImgbedConf struct {
 }
 
 type AuditorConf struct {
-	Region      string `yaml:"region"`
-	HookURL     string `yaml:"hookUrl"`
-	ApiKey      string `yaml:"apiKey"`
-	WebHookPath string `yaml:"webhookPath"`
-	Effect      string `yaml:"effect"`
-	MaxResubmit int    `yaml:"maxResubmit"`
+	Region      string        `yaml:"region"`
+	HookURL     string        `yaml:"hookUrl"`
+	ApiKey      string        `yaml:"apiKey"`
+	WebHookPath string        `yaml:"webhookPath"`
+	Effect      AuditorEffect `yaml:"effect"`
+	MaxResubmit int           `yaml:"maxResubmit"`
+}
+
+// AuditorEffect 审核生效模式。活动与帖子分别配置，缺省子项各按默认：
+//
+//	auditor:
+//	  effect:
+//	    activity: slow            # 未配置按 slow（先审后发）
+//	    post: fast                # 未配置按 fast（先发后审）
+//
+// 兼容只写一个标量的旧配置 effect: slow，此时该值**只作用于活动**：帖子继续按默认
+// 先发后审。这样老配置升级后不会把帖子静默切成先审后发（帖子免审核时代的口径是立即可见），
+// 要改帖子策略必须显式写 post 子项。
+type AuditorEffect struct {
+	Activity string `yaml:"activity"`
+	Post     string `yaml:"post"`
 }
 
 // DefaultMaxResubmit 未配置或配置非法时的重新送审次数上限。
@@ -84,13 +101,70 @@ const (
 	EffectSlow = "slow" // 先审后发
 )
 
-// EffectMode 归一化审核生效模式：只有显式配置为 fast 才先发后审，其余一律按 slow 先审后发。
+// ActivityMode 归一化活动审核模式：只有显式配置为 fast 才先发后审，其余一律按 slow 先审后发。
 // 未配置或拼写错误时 fail-closed：宁可让未过审内容少曝光，也不能把它放给普通访客。
-func (c AuditorConf) EffectMode() string {
-	if c.Effect == EffectFast {
-		return EffectFast
+func (c AuditorConf) ActivityMode() string {
+	return normalizeEffect(c.Effect.Activity, EffectSlow)
+}
+
+// PostMode 归一化帖子审核模式：只读 effect.post，未配置或拼写错误时按 fast 先发后审
+// （帖子以尽快可见为先，审核结论由回调下发、驳回即下架），显式配置为 slow 才改为先审后发。
+func (c AuditorConf) PostMode() string {
+	return normalizeEffect(c.Effect.Post, EffectFast)
+}
+
+// normalizeEffect 只把 fast/slow 认作有效取值，其余一律回退到该类内容的默认模式。
+func normalizeEffect(v, fallback string) string {
+	if v == EffectFast || v == EffectSlow {
+		return v
 	}
-	return EffectSlow
+	return fallback
+}
+
+// effectDecodeHook 让 auditor.effect 的标量旧写法展开成 {activity}：
+// 标量只作用于活动，帖子继续读自己的子项（缺省按 fast），避免老配置升级后
+// 把帖子静默切成先审后发。映射写法原样放行，交给结构体字段匹配。
+// viper 走 mapstructure 解析，默认不会把标量塞进结构体，故在解析阶段拦一层。
+func effectDecodeHook(_ reflect.Type, target reflect.Type, data any) (any, error) {
+	if target != reflect.TypeOf(AuditorEffect{}) {
+		return data, nil
+	}
+	switch v := data.(type) {
+	case string:
+		return map[string]any{"activity": v}, nil
+	case map[string]any, map[any]any:
+		return data, nil
+	default:
+		// 非字符串标量（如 effect: 1）按非法取值处理，交给归一化回退默认，
+		// 不让整份配置解析失败导致服务起不来。
+		return map[string]any{"activity": fmt.Sprint(data)}, nil
+	}
+}
+
+// stringToWeakSliceHookFunc 与 viper 的默认钩子等价：目标类型只要是切片，
+// 就把字符串按分隔符拆开。mapstructure 自带的 StringToSliceHookFunc 只认 []string，
+// 直接拿它替换默认钩子会让 []int 之类的字段解析失败。
+func stringToWeakSliceHookFunc(sep string) mapstructure.DecodeHookFunc {
+	return func(f reflect.Type, t reflect.Type, data any) (any, error) {
+		if f.Kind() != reflect.String || t.Kind() != reflect.Slice {
+			return data, nil
+		}
+		raw := data.(string)
+		if raw == "" {
+			return []string{}, nil
+		}
+		return strings.Split(raw, sep), nil
+	}
+}
+
+// decodeConf 是 viper 解析配置的唯一入口：除常规字段外还要带 auditor.effect 的兼容钩子。
+// 自定义钩子会整体顶掉 viper 的默认钩子，故需把默认的时长/弱切片转换显式串上。
+func decodeConf(v *viper.Viper, out any) error {
+	return v.Unmarshal(out, viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
+		effectDecodeHook,
+		mapstructure.StringToTimeDurationHookFunc(),
+		stringToWeakSliceHookFunc(","),
+	)))
 }
 
 type KafkaConf struct {
@@ -139,10 +213,20 @@ func InitConf() *Conf {
 	}
 
 	var eg Conf
-	err = v.Unmarshal(&eg)
+	err = decodeConf(v, &eg)
 	if err != nil {
 		log.Fatal(err)
 		return nil
+	}
+
+	// 归一化会把非法取值静默换成默认模式，启动时显式告警，避免配错而无人察觉。
+	for _, item := range []struct{ key, value, fallback string }{
+		{"auditor.effect.activity", eg.Auditor.Effect.Activity, EffectSlow},
+		{"auditor.effect.post", eg.Auditor.Effect.Post, EffectFast},
+	} {
+		if item.value != "" && item.value != EffectFast && item.value != EffectSlow {
+			log.Printf("%s = %q 非法，按 %s 处理", item.key, item.value, item.fallback)
+		}
 	}
 
 	encrypt.SetKey(eg.PIIKey)

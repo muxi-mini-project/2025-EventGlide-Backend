@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/raiki02/EG/config"
 	"github.com/raiki02/EG/internal/model"
 	"github.com/raiki02/EG/pkg/logger"
 	"go.uber.org/zap"
@@ -25,14 +26,16 @@ type FeedTotalCnt struct {
 }
 
 type FeedDao struct {
-	db *gorm.DB
-	l  *zap.Logger
+	db     *gorm.DB
+	effect string
+	l      *zap.Logger
 }
 
-func NewFeedDao(db *gorm.DB, l *logger.LoggerSet) *FeedDao {
+func NewFeedDao(db *gorm.DB, cfg *config.Conf, l *logger.LoggerSet) *FeedDao {
 	return &FeedDao{
-		db: db,
-		l:  l.Feed.Named("dao"),
+		db:     db,
+		effect: cfg.Auditor.PostMode(),
+		l:      l.Feed.Named("dao"),
 	}
 }
 
@@ -191,19 +194,22 @@ func (fd *FeedDao) GetPictureFromRootID(ctx context.Context, rootId int64) (stri
 }
 
 // AccessiblePostBatch 一次查询返回给定帖子 id 中 viewer 可访问的集合（feed 标记不可访问内容用）。
-// 可访问 = 帖子存在、非被拒（帖子不再送审，故仅历史 reject 需排除）、且（公开 或 viewer 本人发布）。
-// 私密他人帖、已删帖、历史 reject 帖同样不可访问。
+// 可访问 = 帖子存在、公开或 viewer 本人发布、且审核可见；审核可见与详情/列表同一套口径
+// （见 PostDao.SetEffectForViewer）：fast 先发后审只挡 reject，slow 先审后发只放 pass，
+// 两者都对 viewer 本人发帖豁免，避免作者在自己通知流里看到"内容已删除"。
+// 私密他人帖、已删帖、审核不可见帖同样不可访问。
 func (fd *FeedDao) AccessiblePostBatch(ctx context.Context, viewer string, postIds []int64) (map[int64]bool, error) {
 	accessible := make(map[int64]bool, len(postIds))
 	if len(postIds) == 0 {
 		return accessible, nil
 	}
+	checking, args := postCheckingVisible(fd.effect, "post", viewer)
 	var found []int64
 	if err := fd.db.WithContext(ctx).
 		Table(TableNamePost).
 		Where("id IN ?", postIds).
 		Where("visibility = ? OR student_id = ?", model.PostVisibilityPublic, viewer).
-		Where("is_checking != ?", "reject").
+		Where(checking, args...).
 		Pluck("id", &found).Error; err != nil {
 		fd.l.Error("Batch check post accessible failed", zap.Error(err))
 		return nil, err

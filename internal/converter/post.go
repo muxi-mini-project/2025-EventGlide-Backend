@@ -18,8 +18,10 @@ func CreatePostFromReq(r *req.CreatePostReq, studentID string) *model.Post {
 		StudentID: studentID,
 		Title:     r.Title,
 		Introduce: r.Introduce,
-		// 帖子不送审：创建即为已通过，直接可见；可见性一律从公开起步，私密由作者事后在详情页切换。
-		IsChecking: "pass",
+		// 帖子落库即为审核中，由后台 worker 送审；可见性按 auditor.effect.post（默认 fast
+		// 先发后审，审核中即可见；slow 则等 pass），被驳回后由回调下架。
+		// 可见性一律从公开起步，私密由作者事后在详情页切换。
+		IsChecking: "checking",
 		Visibility: model.PostVisibilityPublic,
 		Images:     ImagesFromUrls(r.ShowImg, id, "post"),
 	}
@@ -115,6 +117,15 @@ func ToCreatePostResp(d model.PostDetail) resp.CreatePostResp {
 	res.UserInfo.Username = d.Author.Name
 	res.UserInfo.School = d.Author.School
 	return res
+}
+
+// PostToAuditReq 将已落库的帖子还原为审核请求，供后台送审路径使用。
+func PostToAuditReq(post *model.Post) *req.CreatePostReq {
+	return &req.CreatePostReq{
+		Title:     post.Title,
+		Introduce: post.Introduce,
+		ShowImg:   ImagesToUrls(post.Images),
+	}
 }
 
 func ToCreatePostRespFromDraft(d model.PostDraft, author model.UserBrief) resp.CreatePostResp {

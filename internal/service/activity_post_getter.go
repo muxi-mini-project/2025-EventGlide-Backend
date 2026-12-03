@@ -34,18 +34,18 @@ type SubjectGetter interface {
 }
 
 type subjectGetter struct {
-	ad     *repo.ActivityRepo
-	pd     *repo.PostRepo
-	cd     *dao.CommentDao
-	effect string
+	ad             *repo.ActivityRepo
+	pd             *repo.PostRepo
+	cd             *dao.CommentDao
+	activityEffect string
 }
 
 func NewSubjectGetter(ad *repo.ActivityRepo, pd *repo.PostRepo, cd *dao.CommentDao, cfg *config.Conf) SubjectGetter {
 	return &subjectGetter{
-		ad:     ad,
-		pd:     pd,
-		cd:     cd,
-		effect: cfg.Auditor.EffectMode(),
+		ad:             ad,
+		pd:             pd,
+		cd:             cd,
+		activityEffect: cfg.Auditor.ActivityMode(),
 	}
 }
 
@@ -61,7 +61,7 @@ func (g *subjectGetter) ActivityVisibleTo(ctx context.Context, id int64, viewer 
 		}
 		return false, err
 	}
-	if ActivityVisible(act.IsChecking, act.StudentID, viewer, false, g.effect) {
+	if ActivityVisible(act.IsChecking, act.StudentID, viewer, false, g.activityEffect) {
 		return true, nil
 	}
 	if viewer == "" {
@@ -71,7 +71,7 @@ func (g *subjectGetter) ActivityVisibleTo(ctx context.Context, id int64, viewer 
 	if err != nil {
 		return false, err
 	}
-	return ActivityVisible(act.IsChecking, act.StudentID, viewer, isSigner, g.effect), nil
+	return ActivityVisible(act.IsChecking, act.StudentID, viewer, isSigner, g.activityEffect), nil
 }
 
 func (g *subjectGetter) GetSubjectInfo(ctx context.Context, id int64, sub string) (SubjectInfo, error) {
