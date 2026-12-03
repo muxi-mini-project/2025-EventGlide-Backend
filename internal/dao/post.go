@@ -27,6 +27,7 @@ type PostDaoHdl interface {
 	FindPostsByIds(ctx context.Context, ids []int64, viewer string) ([]model.Post, error)
 	IsPostVisibleTo(ctx context.Context, id int64, viewer string) (bool, error)
 	SetVisibility(ctx context.Context, id int64, studentID, visibility string) (bool, error)
+	FindPendingAuditorPosts(ctx context.Context) ([]model.Post, error)
 }
 
 type PostDao struct {
@@ -38,7 +39,7 @@ type PostDao struct {
 func NewPostDao(db *gorm.DB, cfg *config.Conf, l *logger.LoggerSet) *PostDao {
 	return &PostDao{
 		db:     db,
-		effect: cfg.Auditor.EffectMode(),
+		effect: cfg.Auditor.PostMode(),
 		l:      l.Post.Named("dao"),
 	}
 }
@@ -159,22 +160,24 @@ func (pd *PostDao) FindPostByUser(ctx context.Context, sid string, keyword strin
 	var total int64
 	offset := (page - 1) * limit
 
+	// 用户内搜索查的是本人的帖子（调用方传的就是当前登录用户），故走本人豁免口径，
+	// 与个人主页一致：自己的审核中/被驳回帖子同样能搜到。
 	var err error
 	if keyword == "" {
-		err = pd.db.WithContext(ctx).Scopes(pd.SetEffect()).Preload("Images").Where("student_id = ?", sid).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
+		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Preload("Images").Where("student_id = ?", sid).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
 		if err != nil {
 			return nil, err
 		}
-		err = pd.db.WithContext(ctx).Scopes(pd.SetEffect()).Where("student_id = ?", sid).Model(&model.Post{}).Count(&total).Error
+		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Where("student_id = ?", sid).Model(&model.Post{}).Count(&total).Error
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		err = pd.db.WithContext(ctx).Scopes(pd.SetEffect()).Preload("Images").Where("student_id = ? and title like ?", sid, fmt.Sprintf("%%%s%%", keyword)).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
+		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Preload("Images").Where("student_id = ? and title like ?", sid, fmt.Sprintf("%%%s%%", keyword)).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
 		if err != nil {
 			return nil, err
 		}
-		err = pd.db.WithContext(ctx).Scopes(pd.SetEffect()).Where("student_id = ? and title like ?", sid, fmt.Sprintf("%%%s%%", keyword)).Model(&model.Post{}).Count(&total).Error
+		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Where("student_id = ? and title like ?", sid, fmt.Sprintf("%%%s%%", keyword)).Model(&model.Post{}).Count(&total).Error
 		if err != nil {
 			return nil, err
 		}
@@ -210,11 +213,11 @@ func (pd *PostDao) FindPostByOwnerID(ctx context.Context, id string, viewer stri
 	var total int64
 	offset := (page - 1) * limit
 
-	err := pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.VisibleTo(viewer)).Preload("Images").Where("student_id = ?", id).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
+	err := pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(viewer), pd.VisibleTo(viewer)).Preload("Images").Where("student_id = ?", id).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
 	if err != nil {
 		return nil, err
 	}
-	err = pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.VisibleTo(viewer)).Where("student_id = ?", id).Model(&model.Post{}).Count(&total).Error
+	err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(viewer), pd.VisibleTo(viewer)).Where("student_id = ?", id).Model(&model.Post{}).Count(&total).Error
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +229,23 @@ func (pd *PostDao) FindPostByOwnerID(ctx context.Context, id string, viewer stri
 	}, nil
 }
 
+// FindPendingAuditorPosts 捞出待送审的帖子：仍为 checking 且尚无已推送的审核表单。
+// 帖子在审核回调前一直保持 checking，直接按状态扫会把已推送的帖子也捞回来
+// （每 tick 重复查询、并为其预加载图片），故用 NOT EXISTS 排除已推送表单
+// （auditor_form 的 (activity_id, subject) 唯一索引可命中）。
+func (pd *PostDao) FindPendingAuditorPosts(c context.Context) ([]model.Post, error) {
+	var posts []model.Post
+	err := pd.db.WithContext(c).
+		Where("is_checking = ?", "checking").
+		Where("NOT EXISTS (SELECT 1 FROM auditor_form af WHERE af.activity_id = post.id AND af.subject = ? AND af.pushed_at IS NOT NULL)", model.SubjectPost).
+		Preload("Images").
+		Find(&posts).Error
+	if err != nil {
+		return nil, err
+	}
+	return posts, nil
+}
+
 func (pd *PostDao) FindPostById(ctx context.Context, id int64) (model.Post, error) {
 	var post model.Post
 	err := pd.db.WithContext(ctx).Preload("Images").Where("id = ?", id).First(&post).Error
@@ -235,21 +255,23 @@ func (pd *PostDao) FindPostById(ctx context.Context, id int64) (model.Post, erro
 	return post, nil
 }
 
-// FindVisiblePostById 取 viewer 有权查看的帖子：审核可见（SetEffect）且（公开帖或 viewer 本人帖）。
-// 不可见与不存在同样返回 gorm.ErrRecordNotFound，不区分，避免泄露私密帖存在性。
+// FindVisiblePostById 取 viewer 有权查看的帖子：审核可见（本人豁免，见 SetEffectForViewer）
+// 且（公开帖或 viewer 本人帖）。不可见与不存在同样返回 gorm.ErrRecordNotFound，
+// 不区分，避免泄露私密帖存在性。
 func (pd *PostDao) FindVisiblePostById(ctx context.Context, id int64, viewer string) (model.Post, error) {
 	var post model.Post
-	err := pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.VisibleTo(viewer)).Preload("Images").Where("id = ?", id).First(&post).Error
+	err := pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(viewer), pd.VisibleTo(viewer)).Preload("Images").Where("id = ?", id).First(&post).Error
 	if err != nil {
 		return model.Post{}, err
 	}
 	return post, nil
 }
 
-// IsPostVisibleTo 判断 viewer 是否可查看指定帖子（审核可见且公开或本人帖）。帖子不存在返回 false。
+// IsPostVisibleTo 判断 viewer 是否可查看指定帖子（审核可见且公开或本人帖，本人豁免审核过滤）。
+// 帖子不存在返回 false。
 func (pd *PostDao) IsPostVisibleTo(ctx context.Context, id int64, viewer string) (bool, error) {
 	var count int64
-	err := pd.db.WithContext(ctx).Model(&model.Post{}).Scopes(pd.SetEffect(), pd.VisibleTo(viewer)).Where("id = ?", id).Count(&count).Error
+	err := pd.db.WithContext(ctx).Model(&model.Post{}).Scopes(pd.SetEffectForViewer(viewer), pd.VisibleTo(viewer)).Where("id = ?", id).Count(&count).Error
 	if err != nil {
 		return false, err
 	}
@@ -277,7 +299,9 @@ func (pd *PostDao) SetVisibility(ctx context.Context, id int64, studentID, visib
 	return true, nil
 }
 
-// SetEffect 与活动列表同规则：fast 只挡被驳回的帖子，其余（含未配置）按 slow 只放已通过的。
+// SetEffect 按帖子的审核模式过滤列表（auditor.effect.post，未配置默认 fast 先发后审）：
+// fast 只挡被驳回的帖子，审核中的照常可见；slow 先审后发，只放已通过的。
+// 活动用 auditor.effect.activity，两类内容可以分开配置。
 func (pd *PostDao) SetEffect() func(db *gorm.DB) *gorm.DB {
 	if pd.effect == config.EffectFast {
 		return func(db *gorm.DB) *gorm.DB {
@@ -286,6 +310,30 @@ func (pd *PostDao) SetEffect() func(db *gorm.DB) *gorm.DB {
 	}
 	return func(db *gorm.DB) *gorm.DB {
 		return db.Where("is_checking = ?", "pass")
+	}
+}
+
+// postCheckingVisible 返回"帖子对 viewer 审核可见"的 SQL 条件与参数，table 为帖子表名或别名。
+// fast 先发后审只挡 reject，slow 先审后发只放 pass，两者都对 viewer 本人发帖豁免
+// （作者被驳回后仍能在个人主页看到帖子与原因，不至于内容凭空消失）。
+// 列表、详情、互动写兜底、通知流共用这一份，避免以后新增审核状态时多处口径分叉
+// （与 ActivityVisible 用同一套状态白名单思路对应）。
+// 括号写在这里，不依赖 ORM 是否给表达式补括号：`A AND B OR C` 的优先级会让
+// student_id 逃出前面的 AND，那是私密帖泄漏级别的问题。
+func postCheckingVisible(effect, table, viewer string) (string, []any) {
+	if effect == config.EffectFast {
+		return "(" + table + ".is_checking != ? OR " + table + ".student_id = ?)", []any{"reject", viewer}
+	}
+	return "(" + table + ".is_checking = ? OR " + table + ".student_id = ?)", []any{"pass", viewer}
+}
+
+// SetEffectForViewer 在审核过滤上叠加"本人豁免"。只用于归属相关的读路径
+// （详情、个人主页、点赞/收藏列表、互动写兜底、通知流）；广场与搜索用 SetEffect，
+// 审核中与被驳回的帖子不进公共列表。
+func (pd *PostDao) SetEffectForViewer(viewer string) func(db *gorm.DB) *gorm.DB {
+	cond, args := postCheckingVisible(pd.effect, "post", viewer)
+	return func(db *gorm.DB) *gorm.DB {
+		return db.Where(cond, args...)
 	}
 }
 
@@ -319,6 +367,6 @@ func (pd *PostDao) FindPostsByIds(c context.Context, ids []int64, viewer string)
 		return []model.Post{}, nil
 	}
 	var posts []model.Post
-	err := pd.db.WithContext(c).Scopes(pd.SetEffect(), pd.VisibleTo(viewer)).Preload("Images").Where("id IN ?", ids).Find(&posts).Error
+	err := pd.db.WithContext(c).Scopes(pd.SetEffectForViewer(viewer), pd.VisibleTo(viewer)).Preload("Images").Where("id IN ?", ids).Find(&posts).Error
 	return posts, err
 }

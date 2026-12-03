@@ -35,7 +35,11 @@ type fakeAuditorRepo struct {
 	reasons        map[int64]string    // FindReasonsByActivityIDs 的返回值
 	pushedPending  []model.AuditorForm // FindPushedPending 的返回值
 	expiredForms   []model.AuditorForm // FindExpiredPushedPending 的返回值
+	orphanForms    []model.AuditorForm // FindOrphanPendingPostForms 的返回值
 	markRevokedErr error               // 非 nil 时 MarkRevoked 返回该错误
+	resetPushedIds []int64             // ResetPushed 收到的表单 id
+	requeueAllowed bool                // false 时 ResetPushed 模拟目标已不在审核中
+	postChecking   bool                // PostIsChecking 的返回值
 }
 
 var _ dao.AuditorRepository = (*fakeAuditorRepo)(nil)
@@ -63,7 +67,18 @@ func (f *fakeAuditorRepo) Update(_ context.Context, _ int64, status string, reas
 	return nil
 }
 
-func (f *fakeAuditorRepo) FindReasonsByActivityIDs(_ context.Context, ids []int64) (map[int64]string, error) {
+// UpdateIfUnchanged 模拟比较并交换：expected 与当前状态不一致时不写库。
+func (f *fakeAuditorRepo) UpdateIfUnchanged(_ context.Context, formId int64, expected, status, reason string) (bool, error) {
+	if f.byID == nil || f.byID.Id != formId || f.byID.Status != expected {
+		return false, nil
+	}
+	f.byID.Status = status
+	f.updatedTo = status
+	f.updatedReason = reason
+	return true, nil
+}
+
+func (f *fakeAuditorRepo) FindReasonsBySubjectIDs(_ context.Context, subject string, ids []int64) (map[int64]string, error) {
 	if len(ids) == 0 {
 		return map[int64]string{}, nil
 	}
@@ -146,26 +161,72 @@ func (f *fakeAuditorRepo) FindExpiredPushedPending(_ context.Context, afterID in
 	return out, nil
 }
 
-// MarkRevoked 模拟写入 revoked_at：只更新内存中的过期表单副本，供后续查询过滤。
+// FindOrphanPendingPostForms 模拟孤儿帖子表单查询：已撤销的行不再返回，按 id 游标推进。
+func (f *fakeAuditorRepo) FindOrphanPendingPostForms(_ context.Context, afterID int64, limit int) ([]model.AuditorForm, error) {
+	forms := append([]model.AuditorForm(nil), f.orphanForms...)
+	sort.Slice(forms, func(i, j int) bool { return forms[i].Id < forms[j].Id })
+	var out []model.AuditorForm
+	for _, form := range forms {
+		if form.RevokedAt == nil && form.Id > afterID {
+			out = append(out, form)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ResetPushed 记录重推请求，并把内存副本的 pushed_at 清空以模拟回到待送审队列。
+// requeueAllowed 为 false 时模拟"目标已不在审核中"，返回未重新排队。
+func (f *fakeAuditorRepo) ResetPushed(_ context.Context, formId int64) (bool, error) {
+	if !f.requeueAllowed {
+		return false, nil
+	}
+	f.resetPushedIds = append(f.resetPushedIds, formId)
+	for i := range f.pushedPending {
+		if f.pushedPending[i].Id == formId {
+			f.pushedPending[i].PushedAt = nil
+		}
+	}
+	return true, nil
+}
+
+// PostIsChecking 模拟帖子审核状态回查。
+func (f *fakeAuditorRepo) PostIsChecking(_ context.Context, postId int64) (bool, error) {
+	return f.postChecking, nil
+}
+
+// MarkRevoked 模拟写入 revoked_at：只更新内存中的表单副本，供后续查询过滤。
 func (f *fakeAuditorRepo) MarkRevoked(_ context.Context, formId int64, revokedAt time.Time) error {
 	if f.markRevokedErr != nil {
 		return f.markRevokedErr
 	}
-	for i := range f.expiredForms {
-		if f.expiredForms[i].Id == formId {
-			f.expiredForms[i].RevokedAt = &revokedAt
-			return nil
+	for _, list := range [][]model.AuditorForm{f.expiredForms, f.orphanForms, f.pushedPending} {
+		for i := range list {
+			if list[i].Id == formId {
+				list[i].RevokedAt = &revokedAt
+				return nil
+			}
 		}
+	}
+	if f.byID != nil && f.byID.Id == formId {
+		f.byID.RevokedAt = &revokedAt
 	}
 	return nil
 }
 
 // revokedForm 返回内存中该表单的 revoked_at，nil 表示未被标记撤销。
 func (f *fakeAuditorRepo) revokedForm(formId int64) *time.Time {
-	for i := range f.expiredForms {
-		if f.expiredForms[i].Id == formId {
-			return f.expiredForms[i].RevokedAt
+	for _, list := range [][]model.AuditorForm{f.expiredForms, f.orphanForms, f.pushedPending} {
+		for i := range list {
+			if list[i].Id == formId {
+				return list[i].RevokedAt
+			}
 		}
+	}
+	if f.byID != nil && f.byID.Id == formId {
+		return f.byID.RevokedAt
 	}
 	return nil
 }
@@ -436,7 +497,66 @@ func TestReconcilePendingForms_SyncsConclusion(t *testing.T) {
 	}
 }
 
-// TestReconcilePendingForms_SkipsMissing 平台无该条目时仅告警，不重推、不落库。
+// TestReconcilePendingForms_RequeuesMissingPost 帖子的平台条目丢失时清掉 pushed_at 重推：
+// 帖子没有别的收敛出口，不重推的话 fast 模式会永远挂在审核中、slow 模式永远不出现。
+func TestReconcilePendingForms_RequeuesMissingPost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"msg":"","code":200,"data":{"items":[]}}`))
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushed := time.Now()
+	repo := &fakeAuditorRepo{
+		requeueAllowed: true,
+		pushedPending: []model.AuditorForm{
+			{Id: 42, ActivityId: 1001, Subject: SubjectPost, Status: "pending", PushedAt: &pushed},
+		},
+	}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	svc.ReconcilePendingForms(context.Background())
+
+	if len(repo.resetPushedIds) != 1 || repo.resetPushedIds[0] != 42 {
+		t.Fatalf("missing post form must be requeued, got %v", repo.resetPushedIds)
+	}
+	if repo.updatedTo != "" {
+		t.Fatalf("missing item must not be written back, got %q", repo.updatedTo)
+	}
+}
+
+// TestReconcilePendingForms_ClosesMissingPostWhenConcluded 平台条目丢失、但帖子已不在审核中时
+// 不能清 pushed_at（worker 只扫 checking，清了这行就彻底没人管），要把表单收敛为已关闭。
+func TestReconcilePendingForms_ClosesMissingPostWhenConcluded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"msg":"","code":200,"data":{"items":[]}}`))
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushed := time.Now()
+	repo := &fakeAuditorRepo{pushedPending: []model.AuditorForm{
+		{Id: 42, ActivityId: 1001, Subject: SubjectPost, Status: "pending", PushedAt: &pushed},
+	}}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	svc.ReconcilePendingForms(context.Background())
+
+	if len(repo.resetPushedIds) != 0 {
+		t.Fatalf("concluded post must not be requeued, got %v", repo.resetPushedIds)
+	}
+	if repo.revokedForm(42) == nil {
+		t.Fatalf("missing item for a concluded post must be closed locally")
+	}
+}
+
+// TestReconcilePendingForms_SkipsMissing 平台无该条目时活动仅告警，不重推、不落库。
 func TestReconcilePendingForms_SkipsMissing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"msg":"","code":200,"data":{"items":[]}}`))
@@ -454,6 +574,9 @@ func TestReconcilePendingForms_SkipsMissing(t *testing.T) {
 
 	if repo.updatedTo != "" {
 		t.Fatalf("missing item must not be written back, got %q", repo.updatedTo)
+	}
+	if len(repo.resetPushedIds) != 0 {
+		t.Fatalf("activity form must not be requeued automatically, got %v", repo.resetPushedIds)
 	}
 }
 
@@ -538,7 +661,6 @@ func TestRevokeExpiredForms_RevokesOnlyPending(t *testing.T) {
 	}
 	queriesAfterFirstRound := queryCnt
 	mu.Unlock()
-
 	// 两条都已写入 revoked_at：撤销过的与已出结论的都不再参与下一轮扫描。
 	if repo.revokedForm(42) == nil {
 		t.Fatalf("deleted form must have revoked_at set")
@@ -948,5 +1070,208 @@ func TestPlatformStatus(t *testing.T) {
 				t.Fatalf("expected status %q, got %q", tt.want, got)
 			}
 		})
+	}
+}
+
+// TestRevokeOrphanPostForms_RevokesAndCloses 已删帖子的 pending 表单要撤销平台条目并写 revoked_at；
+// 已关闭的行不再回查平台，避免每小时重复请求。
+func TestRevokeOrphanPostForms_RevokesAndCloses(t *testing.T) {
+	var mu sync.Mutex
+	var deleted []string
+	queryCnt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			mu.Lock()
+			queryCnt++
+			mu.Unlock()
+			ids := r.URL.Query().Get("ids")
+			_, _ = fmt.Fprintf(w, `{"msg":"","code":200,"data":{"items":[{"status":0,"hook_id":%s}]}}`, ids)
+		case http.MethodDelete:
+			mu.Lock()
+			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"msg":"","code":200,"data":9}`))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fakeAuditorRepo{orphanForms: []model.AuditorForm{
+		{Id: 9, ActivityId: 1001, Subject: SubjectPost, Status: "pending", PushedAt: func() *time.Time { now := time.Now(); return &now }()},
+	}}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	svc.RevokeOrphanPostForms(context.Background())
+
+	mu.Lock()
+	if len(deleted) != 1 || !strings.HasSuffix(deleted[0], "/9") {
+		mu.Unlock()
+		t.Fatalf("orphan post form should be deleted on platform, got %v", deleted)
+	}
+	queriesAfterFirstRound := queryCnt
+	mu.Unlock()
+
+	if repo.orphanForms[0].RevokedAt == nil {
+		t.Fatalf("revoked orphan form must be marked with revoked_at")
+	}
+
+	svc.RevokeOrphanPostForms(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if queryCnt != queriesAfterFirstRound {
+		t.Fatalf("revoked rows must not be scanned again, extra platform queries=%d", queryCnt-queriesAfterFirstRound)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("revoked rows must not be deleted again, got %v", deleted)
+	}
+}
+
+// TestRevokeOrphanPostForms_SkipsPlatformForNeverPushed 从未推送、也没被占用的孤儿表单
+// 不可能存在于平台，直接关闭本地行，不必为不存在的 id 打一次查询。
+func TestRevokeOrphanPostForms_SkipsPlatformForNeverPushed(t *testing.T) {
+	var mu sync.Mutex
+	queryCnt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queryCnt++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &fakeAuditorRepo{orphanForms: []model.AuditorForm{
+		{Id: 11, ActivityId: 2002, Subject: SubjectPost, Status: "pending"},
+	}}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	svc.RevokeOrphanPostForms(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if queryCnt != 0 {
+		t.Fatalf("never-pushed form must not query platform, got %d", queryCnt)
+	}
+	if repo.orphanForms[0].RevokedAt == nil {
+		t.Fatalf("never-pushed orphan form should be closed locally")
+	}
+}
+
+// TestReconcilePendingForms_BusinessFailureDoesNotRequeue 平台返回非成功业务码时不能当成
+// "条目缺失"去重推：条目可能还在，只是这次查询被拒。对账应记错误并留待下一轮。
+func TestReconcilePendingForms_BusinessFailureDoesNotRequeue(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// data 形状不合法，SDK 会给出非成功业务码（不是"条目为空"），用于覆盖"业务失败≠缺失"。
+		_, _ = w.Write([]byte(`{"msg":"","code":200,"data":123}`))
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushed := time.Now()
+	repo := &fakeAuditorRepo{
+		requeueAllowed: true,
+		pushedPending: []model.AuditorForm{
+			{Id: 42, ActivityId: 1001, Subject: SubjectPost, Status: "pending", PushedAt: &pushed},
+		},
+	}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	svc.ReconcilePendingForms(context.Background())
+
+	if len(repo.resetPushedIds) != 0 {
+		t.Fatalf("platform business failure must not be treated as a missing item, got requeue %v", repo.resetPushedIds)
+	}
+}
+
+// TestRevokeOrphanPostForms_AdvancesCursorPastActiveLease 一批全是"上传进行中"的表单时，
+// 跳过也要推进游标，否则外层循环会原地重读同一批直到 ctx 到期，并挡住后面的 id。
+func TestRevokeOrphanPostForms_AdvancesCursorPastActiveLease(t *testing.T) {
+	var mu sync.Mutex
+	queryCnt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queryCnt++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lease := time.Now().Add(time.Minute)
+	forms := make([]model.AuditorForm, 0, revokeBatchSize)
+	for i := 1; i <= revokeBatchSize; i++ {
+		forms = append(forms, model.AuditorForm{
+			Id: int64(i), ActivityId: int64(1000 + i), Subject: SubjectPost, Status: "pending", ClaimedAt: &lease,
+		})
+	}
+	repo := &fakeAuditorRepo{orphanForms: forms}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	svc.RevokeOrphanPostForms(ctx)
+
+	if ctx.Err() != nil {
+		t.Fatalf("orphan revoke must finish instead of looping on the same leased batch")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if queryCnt != 0 {
+		t.Fatalf("forms with an active upload lease must not be queried, got %d", queryCnt)
+	}
+	if repo.revokedForm(1) != nil {
+		t.Fatalf("forms with an active upload lease must not be revoked")
+	}
+}
+
+// TestRevokeOrphanPostForms_ExpiredClaimChecksPlatform 曾被占用但没标记 pushed_at 的表单
+// 可能已经在平台上（上传成功、写库失败），租约到期后必须回查平台再决定撤销，而不是直接本地关闭。
+func TestRevokeOrphanPostForms_ExpiredClaimChecksPlatform(t *testing.T) {
+	var mu sync.Mutex
+	queryCnt := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queryCnt++
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"msg":"","code":200,"data":{"items":[]}}`))
+	}))
+	defer srv.Close()
+
+	cli, err := client.NewClient(client.Config{ApiKey: "k", Region: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().Add(-time.Minute)
+	repo := &fakeAuditorRepo{orphanForms: []model.AuditorForm{
+		{Id: 9, ActivityId: 1001, Subject: SubjectPost, Status: "pending", ClaimedAt: &expired},
+	}}
+	svc := &auditorService{MuxiCli: cli, AuditorRepo: repo, l: zap.NewNop()}
+
+	svc.RevokeOrphanPostForms(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if queryCnt != 1 {
+		t.Fatalf("expired claim might already be on platform, expected one status query, got %d", queryCnt)
+	}
+	if repo.revokedForm(9) == nil {
+		t.Fatalf("form must be closed after平台确认条目不存在")
 	}
 }

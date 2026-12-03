@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/raiki02/EG/config"
 	"github.com/raiki02/EG/internal/model"
 	"github.com/raiki02/EG/pkg/logger"
 	"github.com/raiki02/EG/tools"
@@ -13,8 +14,9 @@ import (
 )
 
 type InteractionDao struct {
-	db *gorm.DB
-	l  *zap.Logger
+	db     *gorm.DB
+	effect string
+	l      *zap.Logger
 }
 
 // ErrInvalidSubject 事件 subject 不在支持范围内，属于永久性错误，消费端可直接丢弃
@@ -26,10 +28,11 @@ var ErrSignerDecisionNotAllowed = errors.New("signer decision not allowed")
 // ErrSignerNotApprover 当前用户不是该活动的签署人。
 var ErrSignerNotApprover = errors.New("signer not approver")
 
-func NewInteractionDao(db *gorm.DB, l *logger.LoggerSet) *InteractionDao {
+func NewInteractionDao(db *gorm.DB, cfg *config.Conf, l *logger.LoggerSet) *InteractionDao {
 	return &InteractionDao{
-		db: db,
-		l:  l.Interaction.Named("dao"),
+		db:     db,
+		effect: cfg.Auditor.PostMode(),
+		l:      l.Interaction.Named("dao"),
 	}
 }
 
@@ -215,18 +218,21 @@ func (id *InteractionDao) GetUserLikedActivityIds(c context.Context, userId int6
 }
 
 // GetUserCollectedPostIds 分页返回用户收藏的帖子 id。与帖子表 join 并按 viewer 可见性过滤
-// （公开 或 viewer 本人帖，且排除历史 reject 帖），使 Total 与当页 ids 口径一致，避免分页出现不足/空页。
+// （公开 或 viewer 本人帖，且审核可见），使 Total 与当页 ids 口径一致，避免分页出现不足/空页。
+// 审核过滤跟随 auditor.effect.post，并对 viewer 本人的帖子豁免，与详情/写兜底同一套判定
+// （见 PostDao.SetEffectForViewer），否则 slow 模式下会出现"收藏列表有这条、点进去 404"。
 func (id *InteractionDao) GetUserCollectedPostIds(c context.Context, userId int64, viewer string, page, limit int) (*model.PaginatedPostIds, error) {
 	offset := (page - 1) * limit
 	var ids []int64
 	var total int64
+	checking, checkingArgs := postCheckingVisible(id.effect, "p", viewer)
 
 	err := id.db.WithContext(c).
 		Table("user_post_interaction AS upi").
 		Joins("JOIN post p ON p.id = upi.post_id").
 		Where("upi.user_id = ? AND upi.type = ?", userId, "collect").
 		Where("p.visibility = ? OR p.student_id = ?", model.PostVisibilityPublic, viewer).
-		Where("p.is_checking != ?", "reject").
+		Where(checking, checkingArgs...).
 		Count(&total).Error
 	if err != nil {
 		return nil, err
@@ -237,7 +243,7 @@ func (id *InteractionDao) GetUserCollectedPostIds(c context.Context, userId int6
 		Joins("JOIN post p ON p.id = upi.post_id").
 		Where("upi.user_id = ? AND upi.type = ?", userId, "collect").
 		Where("p.visibility = ? OR p.student_id = ?", model.PostVisibilityPublic, viewer).
-		Where("p.is_checking != ?", "reject").
+		Where(checking, checkingArgs...).
 		Order("upi.id DESC").
 		Limit(limit).Offset(offset).
 		Pluck("upi.post_id", &ids).Error
@@ -253,13 +259,14 @@ func (id *InteractionDao) GetUserLikedPostIds(c context.Context, userId int64, v
 	offset := (page - 1) * limit
 	var ids []int64
 	var total int64
+	checking, checkingArgs := postCheckingVisible(id.effect, "p", viewer)
 
 	err := id.db.WithContext(c).
 		Table("user_post_interaction AS upi").
 		Joins("JOIN post p ON p.id = upi.post_id").
 		Where("upi.user_id = ? AND upi.type = ?", userId, "like").
 		Where("p.visibility = ? OR p.student_id = ?", model.PostVisibilityPublic, viewer).
-		Where("p.is_checking != ?", "reject").
+		Where(checking, checkingArgs...).
 		Count(&total).Error
 	if err != nil {
 		return nil, err
@@ -270,7 +277,7 @@ func (id *InteractionDao) GetUserLikedPostIds(c context.Context, userId int64, v
 		Joins("JOIN post p ON p.id = upi.post_id").
 		Where("upi.user_id = ? AND upi.type = ?", userId, "like").
 		Where("p.visibility = ? OR p.student_id = ?", model.PostVisibilityPublic, viewer).
-		Where("p.is_checking != ?", "reject").
+		Where(checking, checkingArgs...).
 		Order("upi.id DESC").
 		Limit(limit).Offset(offset).
 		Pluck("upi.post_id", &ids).Error

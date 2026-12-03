@@ -43,7 +43,7 @@ func newInteractionServiceForTest(t *testing.T) (*InteractionService, sqlmock.Sq
 	pr := repo.NewPostRepo(pd, nil, ls)
 	cd := dao.NewCommentDao(gdb, ls)
 	sg := NewSubjectGetter(ar, pr, cd, cfg)
-	ir := repo.NewInteractionRepo(dao.NewInteractionDao(gdb, ls), nil, ar, pr, nil)
+	ir := repo.NewInteractionRepo(dao.NewInteractionDao(gdb, cfg, ls), nil, ar, pr, nil)
 	return &InteractionService{sg: sg, id: ir, l: zap.NewNop()}, mock
 }
 
@@ -181,8 +181,8 @@ func TestEnsureTargetVisibleRejectsCommentOnPrivatePost(t *testing.T) {
 	)
 
 	mockCommentRow(mock, commentID, SubjectPost, postID)
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND is_checking = \\? AND \\(visibility = \\? OR student_id = \\?\\)").
-		WithArgs(postID, "pass", model.PostVisibilityPublic, userB).
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `post` WHERE id = \\? AND \\(\\(post.is_checking != \\? OR post.student_id = \\?\\)\\) AND \\(visibility = \\? OR student_id = \\?\\)").
+		WithArgs(postID, "reject", userB, model.PostVisibilityPublic, userB).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 
 	err := svc.ensureTargetVisible(context.Background(), SubjectComment, commentID, userB)

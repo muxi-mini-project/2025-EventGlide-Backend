@@ -31,14 +31,16 @@ type PostService struct {
 	pdh *repo.PostRepo
 	ud  *repo.UserRepo
 	id  *repo.InteractionRepo
+	aud AuditorService
 	l   *zap.Logger
 }
 
-func NewPostService(pdh *repo.PostRepo, ud *repo.UserRepo, id *repo.InteractionRepo, l *logger.LoggerSet) *PostService {
+func NewPostService(pdh *repo.PostRepo, ud *repo.UserRepo, id *repo.InteractionRepo, aud AuditorService, l *logger.LoggerSet) *PostService {
 	return &PostService{
 		pdh: pdh,
 		ud:  ud,
 		id:  id,
+		aud: aud,
 		l:   l.Post.Named("service"),
 	}
 }
@@ -52,13 +54,37 @@ func (ps *PostService) GetAllPost(c context.Context, page, limit int) (*model.Pa
 	return posts, nil
 }
 
-// CreatePost 落库即为已通过（帖子不送审），无需请求内同步上传，创建后立即可见。
+// CreatePost 落库为审核中（is_checking=checking）；送审由后台 worker 异步完成，
+// 请求内不做同步上传，创建接口不因审核服务慢而阻塞。可见性按 auditor.effect.post：
+// 默认 fast 先发后审（审核中即对外可见），配成 slow 时审核通过前只有作者可见。
 func (ps *PostService) CreatePost(c context.Context, post *model.Post) error {
 	if err := ps.pdh.CreatePost(c, post); err != nil {
 		ps.l.Error("Failed to create post", zap.Error(err), zap.Int64("id", post.Id))
 		return errs.ErrPostCreateFailed.Wrap(err)
 	}
 	return nil
+}
+
+// RejectReasons 返回给定帖子中审核不通过者的驳回原因（post id -> reason）。
+// 仅 is_checking='reject' 的帖子返回原因：平台在 pass 时也可能带 msg，不能当作驳回原因展示。
+// 被驳回的帖子只对作者可见（见 PostDao.SetEffectForViewer），因此原因也只会到作者手里。
+// 查询失败只记日志返回空，不阻断列表/详情。
+func (ps *PostService) RejectReasons(c context.Context, posts ...model.Post) map[int64]string {
+	ids := make([]int64, 0, len(posts))
+	for _, post := range posts {
+		if post.IsChecking == model.StanceReject {
+			ids = append(ids, post.Id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	reasons, err := ps.aud.GetPostReasons(c, ids)
+	if err != nil {
+		ps.l.Error("Failed to get post reject reasons", zap.Error(err))
+		return nil
+	}
+	return reasons
 }
 
 func (ps *PostService) FindPostByName(c context.Context, name string, page, limit int) (*model.PaginatedPosts, error) {

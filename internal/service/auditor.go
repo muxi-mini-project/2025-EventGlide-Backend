@@ -44,7 +44,9 @@ type AuditorService interface {
 	MarkPushed(c context.Context, FormId int64, pushedAt time.Time) error
 	ReconcilePendingForms(c context.Context)
 	RevokeExpiredForms(c context.Context)
+	RevokeOrphanPostForms(c context.Context)
 	GetReasons(c context.Context, activityIds []int64) (map[int64]string, error)
+	GetPostReasons(c context.Context, postIds []int64) (map[int64]string, error)
 	PlatformStatus(c context.Context, formId int64) (string, error)
 	DeleteItem(c context.Context, formId int64) error
 }
@@ -65,6 +67,10 @@ type auditorService struct {
 	// 无并发访问；撤销结果持久化在 auditor_form.revoked_at 上（本地行保留作记录），
 	// 因此扫描条件带 revoked_at IS NULL，处理完的行不会再回到游标范围内。
 	revokeCursor int64
+
+	// orphanCursor 是孤儿帖子表单撤销的分批游标（表单 id），与 revokeCursor 同构：
+	// 失败行留在待处理集合里，靠游标跳过它们，避免最小的几条卡死整个队列。
+	orphanCursor int64
 }
 
 // reconcileBatchSize 单批对账条数：用于限制每批 DB 读取与 HTTP 回查量，
@@ -144,10 +150,13 @@ func (a *auditorService) syncExistingFormStatus(c context.Context, id int64) (bo
 		return false, err
 	}
 	if resp.Basic.Code != sdkerrorx.SuccessCode {
+		// 业务失败不等于"平台没有这个条目"：条目可能还在，只是这次查询被拒。
+		// 返回错误让调用方按失败处理（对账不重推、上传路径沿用原来的失败结论），
+		// 避免把平台故障当成条目丢失而清掉 pushed_at 触发错误重推。
 		a.l.Warn("Auditor get items not success",
 			zap.Int("code", resp.Basic.Code), zap.String("msg", resp.Basic.Msg),
 			zap.Error(resp.Basic.Errorx), zap.Int64("formId", id))
-		return false, nil
+		return false, fmt.Errorf("auditor get items not success: code=%d msg=%s", resp.Basic.Code, resp.Basic.Msg)
 	}
 	if len(resp.Items) == 0 {
 		return false, nil
@@ -217,7 +226,12 @@ func (a *auditorService) MarkPushed(c context.Context, FormId int64, pushedAt ti
 
 // GetReasons 批量返回活动的审核原因（activity_id -> reason）。
 func (a *auditorService) GetReasons(c context.Context, activityIds []int64) (map[int64]string, error) {
-	return a.AuditorRepo.FindReasonsByActivityIDs(c, activityIds)
+	return a.AuditorRepo.FindReasonsBySubjectIDs(c, model.SubjectActivity, activityIds)
+}
+
+// GetPostReasons 批量返回帖子的审核原因（post id -> reason）。
+func (a *auditorService) GetPostReasons(c context.Context, postIds []int64) (map[int64]string, error) {
+	return a.AuditorRepo.FindReasonsBySubjectIDs(c, model.SubjectPost, postIds)
 }
 
 // PlatformStatus 回查平台条目的审核状态，返回映射后的 pass/reject/pending；
@@ -264,8 +278,8 @@ func (a *auditorService) ReleaseClaim(c context.Context, FormId int64, leaseUnti
 	return a.AuditorRepo.ReleaseClaim(c, FormId, leaseUntil)
 }
 
-// ReconcilePendingForms 回查"已推送但平台仍 pending"的活动表单，拉取平台结论并落库。
-// 帖子表单已在 FindPushedPending 中按 subject 排除（帖子不审核），不在对账范围内。
+// ReconcilePendingForms 回查"已推送但平台仍 pending"的表单，拉取平台结论并落库。
+// 哪些表单需要回查由 FindPushedPending 决定（未过期活动 + 仍在审核中的帖子）。
 // 平台回调可能丢失，此前的实现只在"上传被拒"时回查，导致丢失回调的表单永久停在 pending。
 // 对账只同步平台已有结论；若平台根本没有该条目（历史推送丢失），仅告警不自动重推——
 // 自动重推有重复创建风险（参见历史 "该条目已被创建" 事故），属需产品单独决策的扩展项。
@@ -292,8 +306,7 @@ func (a *auditorService) ReconcilePendingForms(c context.Context) {
 			if err != nil {
 				a.l.Error("Reconcile pending form failed", zap.Error(err), zap.Int64("formId", form.Id))
 			} else if !ok {
-				a.l.Warn("Pushed auditor form missing on platform, not re-pushing",
-					zap.Int64("formId", form.Id), zap.Int64("targetId", form.ActivityId), zap.String("subject", form.Subject))
+				a.recoverMissingItem(c, form)
 			}
 			// 逐条推进游标：即使本批中途因 ctx 到期中断，下轮也从此处继续，不丢进度。
 			a.reconcileCursor = form.Id
@@ -303,6 +316,35 @@ func (a *auditorService) ReconcilePendingForms(c context.Context) {
 			return
 		}
 	}
+}
+
+// recoverMissingItem 处理"已推送但平台查不到条目"的表单。
+// 帖子走自愈：清掉 pushed_at 让 worker 下一轮重推，平台若已有条目会在上传时报"已存在"，
+// 由 UploadForm 回查收敛，因此重推幂等、且对账十分钟一轮天然限流。
+// 但只有目标帖子仍在 checking 时才真的会被 worker 捞出（worker 只扫 checking），
+// 否则这行会彻底退出所有扫描（对账要求 pushed_at 非空、孤儿扫描要求帖子不存在），
+// 此时把它收敛成"已关闭"，日志也不能声称已重推。
+// 活动维持原来的取舍：只告警不自动重推（重复创建风险需产品单独决策，见 ReconcilePendingForms）。
+func (a *auditorService) recoverMissingItem(c context.Context, form model.AuditorForm) {
+	if form.Subject != model.SubjectPost {
+		a.l.Warn("Pushed auditor form missing on platform, not re-pushing",
+			zap.Int64("formId", form.Id), zap.Int64("targetId", form.ActivityId), zap.String("subject", form.Subject))
+		return
+	}
+	requeued, err := a.AuditorRepo.ResetPushed(c, form.Id)
+	if err != nil {
+		a.l.Error("Reset missing post auditor form failed, will retry next round",
+			zap.Error(err), zap.Int64("formId", form.Id), zap.Int64("targetId", form.ActivityId))
+		return
+	}
+	if requeued {
+		a.l.Warn("Pushed post auditor form missing on platform, requeued for upload",
+			zap.Int64("formId", form.Id), zap.Int64("targetId", form.ActivityId))
+		return
+	}
+	a.l.Warn("Pushed post auditor form missing on platform and target is no longer under audit, closing it",
+		zap.Int64("formId", form.Id), zap.Int64("targetId", form.ActivityId))
+	a.markRevoked(c, form)
 }
 
 // revokeBatchSize/revokeInterval 控制过期条目撤销的节奏：每批读取与平台请求量有界，
@@ -371,46 +413,104 @@ func (a *auditorService) RevokeExpiredForms(c context.Context) {
 	}
 }
 
+// RevokeOrphanPostForms 撤销"帖子已删除、平台仍停在 pending"的审核条目，
+// 避免已删内容继续占用审核队列。
+// 分批游标与过期活动撤销同构：按 id 升序每批 revokeBatchSize 条，取空或不足一批即回绕。
+// 撤销成功的行会写上 revoked_at 而退出待处理集合；失败的行留在集合里，
+// 靠游标跳过去，不会因最小的几条卡死而阻塞后续条目。
+func (a *auditorService) RevokeOrphanPostForms(c context.Context) {
+	for {
+		if c.Err() != nil {
+			a.l.Warn("Revoke orphan post auditor forms aborted: context done", zap.Int64("cursor", a.orphanCursor))
+			return
+		}
+		forms, err := a.AuditorRepo.FindOrphanPendingPostForms(c, a.orphanCursor, revokeBatchSize)
+		if err != nil {
+			a.l.Error("Revoke orphan post auditor forms: find failed", zap.Error(err))
+			return
+		}
+		for i, form := range forms {
+			if c.Err() != nil {
+				a.l.Warn("Revoke orphan post auditor forms aborted: context done", zap.Int64("cursor", a.orphanCursor))
+				return
+			}
+			// 还没推送过的表单分三种：上传进行中（租约内）先跳过；从未被占用则必然没上过平台，
+			// 直接本地关闭；曾被占用但标记失败时平台可能已有条目（上传成功、写 pushed_at 失败），
+			// 必须交给 revokeForm 回查后决定撤销还是关闭。
+			claimed := form.ClaimedAt != nil
+			platformCall := true
+			switch {
+			case form.PushedAt == nil && claimed && form.ClaimedAt.After(time.Now()):
+				platformCall = false
+				// 上传进行中：此时查平台必然"条目缺失"，提前标记撤销会和随后成功的上传撞车，
+				// 留下一条同时带 revoked_at 与 pushed_at 的已删帖记录，两个扫描都不再选它。
+				// 游标在 switch 之后统一推进，避免整批都是租约内的表单时原地打转。
+			case form.PushedAt == nil && !claimed:
+				platformCall = false
+				a.markRevoked(c, form)
+			default:
+				a.revokeForm(c, form)
+			}
+			// 逐条推进游标：中途 ctx 到期也不丢进度。
+			a.orphanCursor = form.Id
+			// 条间限流只为保护平台接口，没打请求的行不必等。
+			if platformCall && i < len(forms)-1 {
+				select {
+				case <-c.Done():
+					return
+				case <-time.After(revokeInterval):
+				}
+			}
+		}
+		if len(forms) < revokeBatchSize {
+			a.orphanCursor = 0
+			return
+		}
+	}
+}
+
 // markRevoked 持久化撤销结果。写库失败只记日志：下一轮扫描会再取到该行，
 // 若平台条目确实已被撤销，回查会返回"条目缺失"并再次走到这里补写。
 func (a *auditorService) markRevoked(c context.Context, form model.AuditorForm) {
 	if err := a.AuditorRepo.MarkRevoked(c, form.Id, time.Now()); err != nil {
-		a.l.Error("Mark expired auditor form revoked failed, will retry next round",
-			zap.Error(err), zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId))
+		a.l.Error("Mark auditor form revoked failed, will retry next round",
+			zap.Error(err), zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId))
 		return
 	}
-	a.l.Info("Revoked expired auditor form",
-		zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId))
+	a.l.Info("Revoked auditor form",
+		zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId))
 }
 
 // revokeForm 对单条表单执行"确认平台仍 pending -> 撤销"。
+// 同时服务于过期活动与已删除帖子两种场景，日志里用 subject 区分。
 func (a *auditorService) revokeForm(c context.Context, form model.AuditorForm) {
 	status, err := a.PlatformStatus(c, form.Id)
 	if err != nil {
 		if errors.Is(err, ErrAuditorItemNotFound) {
 			// 平台上已无该条目：无需撤销，按已完成处理，避免反复回查。
-			a.l.Info("Expired auditor item already gone on platform",
-				zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId))
+			a.l.Info("Auditor item already gone on platform",
+				zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId))
 			a.markRevoked(c, form)
 			return
 		}
-		a.l.Error("Revoke expired auditor form: query platform status failed, will retry",
-			zap.Error(err), zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId))
+		a.l.Error("Revoke auditor form: query platform status failed, will retry",
+			zap.Error(err), zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId))
 		return
 	}
 	switch status {
 	case "pending":
 		// 仍需撤销，继续往下走。
 	case model.StancePass, model.StanceReject:
-		// 平台已出结论：不撤销，标记完成即可。过期活动不再展示，本地结论没有意义。
-		a.l.Info("Expired auditor item already concluded on platform, skip revoke",
-			zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
+		// 平台已出结论：不撤销，标记完成即可。目标要么已过期不再展示、要么已删除，
+		// 本地结论没有意义。
+		a.l.Info("Auditor item already concluded on platform, skip revoke",
+			zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
 		a.markRevoked(c, form)
 		return
 	default:
 		// 状态无法识别：不能确认是否该撤销，留待下一轮重试。
-		a.l.Warn("Revoke expired auditor form: unknown platform status, skip",
-			zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
+		a.l.Warn("Revoke auditor form: unknown platform status, skip",
+			zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
 		return
 	}
 
@@ -424,21 +524,21 @@ func (a *auditorService) revokeForm(c context.Context, form model.AuditorForm) {
 		status, statErr := a.PlatformStatus(c, form.Id)
 		switch {
 		case errors.Is(statErr, ErrAuditorItemNotFound):
-			a.l.Info("Revoked expired auditor form (item gone after delete response)",
-				zap.Error(err), zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId))
+			a.l.Info("Revoked auditor form (item gone after delete response)",
+				zap.Error(err), zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId))
 			a.markRevoked(c, form)
 			return
 		case statErr == nil && (status == model.StancePass || status == model.StanceReject):
-			a.l.Info("Revoked expired auditor form (platform concluded after delete attempt)",
-				zap.Error(err), zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
+			a.l.Info("Revoked auditor form (platform concluded after delete attempt)",
+				zap.Error(err), zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
 			a.markRevoked(c, form)
 			return
 		case statErr == nil:
 			a.l.Warn("Auditor item still on platform after delete attempt",
-				zap.Error(err), zap.Int64("formId", form.Id), zap.String("status", status))
+				zap.Error(err), zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId), zap.String("status", status))
 		}
-		a.l.Error("Revoke expired auditor form failed, will retry",
-			zap.Error(err), zap.Int64("formId", form.Id), zap.Int64("activityId", form.ActivityId))
+		a.l.Error("Revoke auditor form failed, will retry",
+			zap.Error(err), zap.Int64("formId", form.Id), zap.String("subject", form.Subject), zap.Int64("activityId", form.ActivityId))
 		return
 	}
 	a.markRevoked(c, form)

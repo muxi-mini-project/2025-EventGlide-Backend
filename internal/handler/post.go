@@ -7,6 +7,7 @@ import (
 	"github.com/raiki02/EG/api/resp"
 	"github.com/raiki02/EG/internal/converter"
 	"github.com/raiki02/EG/internal/middleware"
+	"github.com/raiki02/EG/internal/model"
 	"github.com/raiki02/EG/internal/service"
 	"github.com/raiki02/EG/pkg/ginx"
 	"github.com/raiki02/EG/pkg/logger"
@@ -60,8 +61,7 @@ func (ph *PostHandler) GetAllPost(ctx *gin.Context, req_ req.ListAllPostsReq, cl
 	if err != nil {
 		return ginx.ReturnError(err)
 	}
-	details := ph.ps.EnrichForSearcher(ctx, paginated.Posts, claims.Subject)
-	return ginx.ReturnSuccess(converter.ToPaginatedListPostsResp(paginated.Total, paginated.Page, paginated.Limit, details))
+	return ginx.ReturnSuccess(ph.postsResp(ctx, paginated, claims.Subject))
 }
 
 // CreatePost
@@ -78,11 +78,9 @@ func (ph *PostHandler) CreatePost(ctx *gin.Context, req_ req.CreatePostReq, clai
 	if err := ph.ps.CreatePost(ctx, post); err != nil {
 		return ginx.ReturnError(err)
 	}
-	loadedPost, err := ph.ps.FindPostById(ctx, post.Id, claims.Subject)
-	if err != nil {
-		return ginx.ReturnError(err)
-	}
-	detail := ph.ps.EnrichOneForSearcher(ctx, &loadedPost, claims.Subject)
+	// 直接用落库的实体构造响应：帖子在 slow 模式下新建即为审核中，按详情查询会因审核
+	// 不可见被当成"帖子不存在"，把成功的创建变成 404。
+	detail := ph.ps.EnrichOneForSearcher(ctx, post, claims.Subject)
 	return ginx.ReturnSuccess(converter.ToCreatePostResp(detail))
 }
 
@@ -100,8 +98,7 @@ func (ph *PostHandler) FindPostByName(ctx *gin.Context, req_ req.FindPostReq, cl
 	if err != nil {
 		return ginx.ReturnError(err)
 	}
-	details := ph.ps.EnrichForSearcher(ctx, paginated.Posts, claims.Subject)
-	return ginx.ReturnSuccess(converter.ToPaginatedListPostsResp(paginated.Total, paginated.Page, paginated.Limit, details))
+	return ginx.ReturnSuccess(ph.postsResp(ctx, paginated, claims.Subject))
 }
 
 // DeletePost
@@ -169,8 +166,7 @@ func (ph *PostHandler) FindPostByOwnerID(ctx *gin.Context, req_ req.FindPostByOw
 	if err != nil {
 		return ginx.ReturnError(err)
 	}
-	details := ph.ps.EnrichForSearcher(ctx, paginated.Posts, claims.Subject)
-	return ginx.ReturnSuccess(converter.ToPaginatedListPostsResp(paginated.Total, paginated.Page, paginated.Limit, details))
+	return ginx.ReturnSuccess(ph.postsResp(ctx, paginated, claims.Subject))
 }
 
 // FindPostByStudentID
@@ -189,8 +185,7 @@ func (ph *PostHandler) FindPostByStudentID(ctx *gin.Context, req_ req.FindPostBy
 	if err != nil {
 		return ginx.ReturnError(err)
 	}
-	details := ph.ps.EnrichForSearcher(ctx, paginated.Posts, claims.Subject)
-	return ginx.ReturnSuccess(converter.ToPaginatedListPostsResp(paginated.Total, paginated.Page, paginated.Limit, details))
+	return ginx.ReturnSuccess(ph.postsResp(ctx, paginated, claims.Subject))
 }
 
 // FindPostById
@@ -201,12 +196,14 @@ func (ph *PostHandler) FindPostByStudentID(ctx *gin.Context, req_ req.FindPostBy
 // @Success 200 {object} resp.Resp{data=resp.ListPostsResp}
 // @Router /post/{id} [get]
 func (ph *PostHandler) FindPostById(ctx *gin.Context, req_ req.FindPostByIdReq, claims jwt.RegisteredClaims) (resp.Resp, error) {
-	posts, err := ph.ps.FindPostById(ctx, int64(req_.Id), claims.Subject)
+	post, err := ph.ps.FindPostById(ctx, int64(req_.Id), claims.Subject)
 	if err != nil {
 		return ginx.ReturnError(err)
 	}
-	details := ph.ps.EnrichOneForSearcher(ctx, &posts, claims.Subject)
-	return ginx.ReturnSuccess(converter.ToListPostResp(details))
+	details := ph.ps.EnrichOneForSearcher(ctx, &post, claims.Subject)
+	res := converter.ToListPostResp(details)
+	res.RejectReason = ph.ps.RejectReasons(ctx, post)[post.Id]
+	return ginx.ReturnSuccess(res)
 }
 
 // SetVisibility
@@ -224,4 +221,27 @@ func (ph *PostHandler) SetVisibility(ctx *gin.Context, req_ req.SetPostVisibilit
 		return ginx.ReturnError(err)
 	}
 	return ginx.ReturnSuccess(nil)
+}
+
+// postsResp 构建帖子列表响应，并补上驳回原因。
+// 被驳回的帖子只对作者可见（PostDao.SetEffectForViewer），所以原因天然只到作者手里；
+// 公共列表里不存在驳回帖，这一步是空操作。
+func (ph *PostHandler) postsResp(ctx *gin.Context, paginated *model.PaginatedPosts, viewer string) resp.PaginatedListPostsResp {
+	details := ph.ps.EnrichForSearcher(ctx, paginated.Posts, viewer)
+	res := converter.ToPaginatedListPostsResp(paginated.Total, paginated.Page, paginated.Limit, details)
+	reasons := ph.ps.RejectReasons(ctx, paginated.Posts...)
+	if len(reasons) == 0 {
+		return res
+	}
+	byID := make(map[int64]model.Post, len(paginated.Posts))
+	for _, post := range paginated.Posts {
+		byID[post.Id] = post
+	}
+	// 按 id 对齐而不是按下标：Enrich 将来若有过滤，原因也不会补到别的帖子上。
+	for i := range res.Details {
+		if post, ok := byID[int64(res.Details[i].Id)]; ok {
+			res.Details[i].RejectReason = reasons[post.Id]
+		}
+	}
+	return res
 }

@@ -47,7 +47,21 @@ func (ad *callbackAuditorService) UpdateStatus(c context.Context, id int64, stat
 		return err
 	}
 
-	// 帖子已不审核，其表单也不在对账范围内，保持直接写库；活动回调则必须先向平台确认。
+	if mapped == model.StanceReject {
+		if runes := []rune(reason); len(runes) > model.AuditorReasonMaxLen {
+			ad.l.Warn("auditor callback reason truncated",
+				zap.Int64("id", id),
+				zap.Int("reasonLen", len(runes)),
+				zap.Bool("truncated", true),
+			)
+			reason = string(runes[:model.AuditorReasonMaxLen])
+		}
+	}
+
+	if form.Subject == model.SubjectPost {
+		return ad.updatePostStatus(c, form, mapped, reason)
+	}
+
 	if form.Subject == model.SubjectActivity {
 		// 回调没有顺序号/版本号：延迟到达的旧 pass/reject 会盖掉新一轮结论，
 		// 平台重置为未审核的 pending 也可能已被后续结论取代。落结论前回查平台当前状态，
@@ -117,18 +131,75 @@ func (ad *callbackAuditorService) UpdateStatus(c context.Context, id int64, stat
 		}
 	}
 
-	if mapped == model.StanceReject {
-		if runes := []rune(reason); len(runes) > model.AuditorReasonMaxLen {
-			ad.l.Warn("auditor callback reason truncated",
-				zap.Int64("id", id),
-				zap.Int("reasonLen", len(runes)),
-				zap.Bool("truncated", true),
-			)
-			reason = string(runes[:model.AuditorReasonMaxLen])
+	return ad.repo.Update(c, id, mapped, reason)
+}
+
+// updatePostStatus 处理帖子回调：先回查平台当前结论再落库。
+// 回调没有顺序号，改判或重试的旧 reject 会把已通过的帖子下架，而帖子没有重送流程，
+// 误下架只能人工改库；平台在通过/不通过两个方向都是权威源，确认后再写。
+// 与活动不同，确认失败时不 park 成 pending：帖子无法重送，parked 表单不会再被对账选中，
+// 会永久停在 pending。改为返回 error 让平台重试。
+func (ad *callbackAuditorService) updatePostStatus(c context.Context, form model.AuditorForm, mapped, reason string) error {
+	ctx, cancel := context.WithTimeout(c, callbackConfirmTimeout)
+	platformStatus, err := ad.aud.PlatformStatus(ctx, form.Id)
+	cancel()
+	if err != nil || platformStatus == "" {
+		ad.l.Warn("cannot confirm platform status for post callback, return error for retry",
+			zap.Int64("formId", form.Id),
+			zap.String("callbackStatus", mapped),
+			zap.String("platformStatus", platformStatus),
+			zap.Error(err))
+		if err != nil {
+			return err
 		}
+		return fmt.Errorf("cannot confirm platform status for post callback: formId=%d", form.Id)
 	}
 
-	return ad.repo.Update(c, id, mapped, reason)
+	if platformStatus == model.StancePending {
+		// 平台把条目重置为待审（或还没给结论）。帖子没有重送流程，分两种情况：
+		//   - 帖子仍在审核中：不动，等平台结论；对账会按 checking 继续回查。
+		//   - 帖子已出结论（含已发布）：不再追这条平台条目，直接把本地表单收敛为已关闭，
+		//     否则它会停在终态、既进不了对账也不再被撤销扫描，平台侧则永久挂着 pending。
+		checking, err := ad.repo.PostIsChecking(c, form.ActivityId)
+		if err != nil {
+			ad.l.Warn("cannot check post audit state for reset callback, return error for retry",
+				zap.Int64("formId", form.Id), zap.Int64("postId", form.ActivityId), zap.Error(err))
+			return err
+		}
+		if checking {
+			ad.l.Info("post form reopened on platform while post still under audit, waiting for conclusion",
+				zap.Int64("formId", form.Id), zap.Int64("postId", form.ActivityId))
+			return nil
+		}
+		ad.l.Warn("post form reopened on platform but post already concluded, closing local form",
+			zap.Int64("formId", form.Id), zap.Int64("postId", form.ActivityId), zap.String("callbackStatus", mapped))
+		return ad.repo.MarkRevoked(c, form.Id, time.Now())
+	}
+
+	if platformStatus != mapped {
+		// 以平台为准，回调自带的原因只对驳回结论有效，跟随结论清空。
+		ad.l.Warn("post callback conflicts with platform status, align to platform",
+			zap.Int64("formId", form.Id), zap.String("callbackStatus", mapped), zap.String("platformStatus", platformStatus))
+		mapped = platformStatus
+		reason = ""
+	}
+
+	// 回查平台与写库之间没有锁：用"回查前读到的表单状态"做比较并交换，只有状态没被别人
+	// 改过的那次才能落库。否则并发下迟到的 pass 会盖掉更新的 reject，把已下架的帖子重新发布。
+	applied, err := ad.repo.UpdateIfUnchanged(c, form.Id, form.Status, mapped, reason)
+	if errors.Is(err, dao.ErrAuditorFormMissing) {
+		ad.l.Info("auditor form gone on post callback, treated as success", zap.Int64("formId", form.Id))
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !applied {
+		ad.l.Warn("post callback conclusion superseded by a concurrent write, skipped",
+			zap.Int64("formId", form.Id), zap.String("observed", form.Status), zap.String("callbackStatus", mapped))
+		return nil
+	}
+	return nil
 }
 
 func NewCallbackAuditor(repo dao.AuditorRepository, aud AuditorService, l *logger.LoggerSet) CallbackAuditorService {

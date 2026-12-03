@@ -3309,6 +3309,10 @@ const docTemplate = `{
                 "publishTime": {
                     "type": "string"
                 },
+                "rejectReason": {
+                    "description": "RejectReason 仅审核不通过时返回，且只有作者能看到被驳回的帖子（见 PostDao.SetEffectForViewer）。",
+                    "type": "string"
+                },
                 "showImg": {
                     "type": "array",
                     "items": {

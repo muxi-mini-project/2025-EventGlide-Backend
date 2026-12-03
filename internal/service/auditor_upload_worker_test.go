@@ -20,6 +20,14 @@ func (f *fakePendingActivities) FindPendingAuditorActivities(context.Context) ([
 	return f.acts, nil
 }
 
+type fakePendingPosts struct {
+	posts []model.Post
+}
+
+func (f *fakePendingPosts) FindPendingAuditorPosts(context.Context) ([]model.Post, error) {
+	return f.posts, nil
+}
+
 // fakeAuditorSvc 以单个内存 form 模拟审核服务，用于验证 worker 的幂等与重试序列。
 type fakeAuditorSvc struct {
 	form         *model.AuditorForm
@@ -28,8 +36,10 @@ type fakeAuditorSvc struct {
 	uploadCnt    int
 	reconcileCnt int
 	revokeCnt    int
+	orphanCnt    int
 	lastSub      string
 	lastFormUrl  string
+	lastWrapper  *req.AuditWrapper
 	reasons      map[int64]string // GetReasons 的返回值
 	reasonIds    []int64          // GetReasons 收到的 activity id
 }
@@ -66,8 +76,9 @@ func (f *fakeAuditorSvc) ReleaseClaim(_ context.Context, _ int64, leaseUntil tim
 	return nil
 }
 
-func (f *fakeAuditorSvc) UploadForm(context.Context, *req.AuditWrapper, int64) error {
+func (f *fakeAuditorSvc) UploadForm(_ context.Context, aw *req.AuditWrapper, _ int64) error {
 	f.uploadCnt++
+	f.lastWrapper = aw
 	return f.uploadErr
 }
 
@@ -93,8 +104,16 @@ func (f *fakeAuditorSvc) RevokeExpiredForms(context.Context) {
 	f.revokeCnt++
 }
 
+func (f *fakeAuditorSvc) RevokeOrphanPostForms(context.Context) {
+	f.orphanCnt++
+}
+
 func (f *fakeAuditorSvc) DeleteItem(context.Context, int64) error {
 	return errors.New("not used")
+}
+
+func (f *fakeAuditorSvc) GetPostReasons(_ context.Context, ids []int64) (map[int64]string, error) {
+	return f.GetReasons(context.Background(), ids)
 }
 
 func (f *fakeAuditorSvc) GetReasons(_ context.Context, ids []int64) (map[int64]string, error) {
@@ -115,6 +134,14 @@ func (f *fakeAuditorSvc) PlatformStatus(context.Context, int64) (string, error) 
 func newWorkerForTest(acts *fakePendingActivities, svc AuditorService) *AuditorUploadWorker {
 	return &AuditorUploadWorker{
 		activityRepo:   acts,
+		auditorService: svc,
+		logger:         &logger.LoggerSet{Auditor: zap.NewNop()},
+	}
+}
+
+func newPostWorkerForTest(posts *fakePendingPosts, svc AuditorService) *AuditorUploadWorker {
+	return &AuditorUploadWorker{
+		postRepo:       posts,
 		auditorService: svc,
 		logger:         &logger.LoggerSet{Auditor: zap.NewNop()},
 	}
@@ -240,11 +267,17 @@ func (f *ctxCheckingSvc) ReconcilePendingForms(context.Context) {}
 
 func (f *ctxCheckingSvc) RevokeExpiredForms(context.Context) {}
 
+func (f *ctxCheckingSvc) RevokeOrphanPostForms(context.Context) {}
+
 func (f *ctxCheckingSvc) DeleteItem(context.Context, int64) error {
 	return errors.New("not used")
 }
 
 func (f *ctxCheckingSvc) GetReasons(context.Context, []int64) (map[int64]string, error) {
+	return nil, nil
+}
+
+func (f *ctxCheckingSvc) GetPostReasons(context.Context, []int64) (map[int64]string, error) {
 	return nil, nil
 }
 
@@ -270,14 +303,112 @@ func TestUpload_IndependentContextPerRecord(t *testing.T) {
 	}
 }
 
-// TestWorkerRevokeInvokesService 撤销任务挂在独立 ticker 上，每轮调用一次服务层撤销。
+// TestPostUpload_IdempotentAcrossTicks 首次 tick 送审后，后续 tick 因 form 已推送而跳过，
+// 不重复远端上传——帖子在回调到达前一直保持 checking，没有这层去重就会每 5s 重复送审。
+func TestPostUpload_IdempotentAcrossTicks(t *testing.T) {
+	posts := &fakePendingPosts{posts: []model.Post{{Id: 1001, StudentID: "S1", Title: "t", IsChecking: "checking"}}}
+	svc := &fakeAuditorSvc{}
+	w := newPostWorkerForTest(posts, svc)
+
+	w.processPendingAuditorPosts(context.Background())
+	if svc.uploadCnt != 1 {
+		t.Fatalf("first tick should upload once, got %d", svc.uploadCnt)
+	}
+	if svc.lastSub != SubjectPost || svc.lastFormUrl != "" {
+		t.Fatalf("post form must use subject=%q formUrl=%q, got subject=%q formUrl=%q", SubjectPost, "", svc.lastSub, svc.lastFormUrl)
+	}
+
+	w.processPendingAuditorPosts(context.Background())
+	if svc.uploadCnt != 1 {
+		t.Fatalf("already-pushed form must not be re-uploaded, got %d uploads", svc.uploadCnt)
+	}
+}
+
+// TestPostUpload_RetriesAfterFailure 上传失败应释放占用，使下个 tick 能立即重试成功。
+func TestPostUpload_RetriesAfterFailure(t *testing.T) {
+	posts := &fakePendingPosts{posts: []model.Post{{Id: 1001, StudentID: "S1", Title: "t", IsChecking: "checking"}}}
+	svc := &fakeAuditorSvc{uploadErr: errors.New("network")}
+	w := newPostWorkerForTest(posts, svc)
+
+	w.processPendingAuditorPosts(context.Background())
+	if svc.form.PushedAt != nil || svc.form.ClaimedAt != nil {
+		t.Fatalf("failed upload must not be marked pushed and must release the claim")
+	}
+
+	svc.uploadErr = nil
+	w.processPendingAuditorPosts(context.Background())
+	if svc.uploadCnt != 2 || svc.form.PushedAt == nil {
+		t.Fatalf("next tick should retry and mark pushed, got uploads=%d pushed=%v", svc.uploadCnt, svc.form.PushedAt)
+	}
+}
+
+// TestWorkerRevokeInvokesService 撤销任务挂在独立 ticker 上，每轮同时清理过期活动与已删帖子的条目。
 func TestWorkerRevokeInvokesService(t *testing.T) {
 	svc := &fakeAuditorSvc{}
 	w := newWorkerForTest(&fakePendingActivities{}, svc)
 
 	w.revoke()
 
-	if svc.revokeCnt != 1 {
-		t.Fatalf("expected 1 revoke round, got %d", svc.revokeCnt)
+	if svc.revokeCnt != 1 || svc.orphanCnt != 1 {
+		t.Fatalf("expected one expired-revoke and one orphan-post-revoke round, got %d / %d", svc.revokeCnt, svc.orphanCnt)
+	}
+}
+
+// fakePostAuthors 模拟用户表查询，只返回给定的昵称。
+type fakePostAuthors struct {
+	names map[string]string
+	ids   []string
+}
+
+func (f *fakePostAuthors) GetUsersByIDs(_ context.Context, ids []string) (map[string]*model.User, error) {
+	f.ids = ids
+	out := make(map[string]*model.User, len(ids))
+	for _, id := range ids {
+		if name, ok := f.names[id]; ok {
+			out[id] = &model.User{StudentID: id, Name: name}
+		}
+	}
+	return out, nil
+}
+
+// TestPostUpload_UsesAuthorName 送审内容里的作者名取发帖人昵称（查不到时退回学号），
+// 不能把学号直接展示给平台审核人员；同一作者的多条帖子只查一次。
+func TestPostUpload_UsesAuthorName(t *testing.T) {
+	posts := &fakePendingPosts{posts: []model.Post{
+		{Id: 1001, StudentID: "S1", Title: "t", IsChecking: "checking"},
+		{Id: 1002, StudentID: "S1", Title: "t2", IsChecking: "checking"},
+	}}
+	svc := &fakeAuditorSvc{}
+	authors := &fakePostAuthors{names: map[string]string{"S1": "张三"}}
+	w := newPostWorkerForTest(posts, svc)
+	w.userRepo = authors
+
+	w.processPendingAuditorPosts(context.Background())
+
+	if svc.lastWrapper == nil {
+		t.Fatalf("upload wrapper not captured")
+	}
+	if svc.lastWrapper.AuthorName != "张三" {
+		t.Fatalf("AuthorName = %q, want 张三", svc.lastWrapper.AuthorName)
+	}
+	if len(authors.ids) != 1 || authors.ids[0] != "S1" {
+		t.Fatalf("expected a single batched lookup for S1, got %v", authors.ids)
+	}
+}
+
+// TestPostUpload_StopsWhenRoundBudgetExhausted 整轮预算用尽后不再启动新记录：
+// 单条记录有自己的 ctx 保证不会互相拖垮，但一轮无界地跑下去会把同 tick 的活动送审挤掉。
+// 没来得及处理的帖子仍是 checking/未推送，下个 tick 会被重新捞出。
+func TestPostUpload_StopsWhenRoundBudgetExhausted(t *testing.T) {
+	posts := &fakePendingPosts{posts: []model.Post{{Id: 1001, StudentID: "S1", Title: "t", IsChecking: "checking"}}}
+	svc := &fakeAuditorSvc{}
+	w := newPostWorkerForTest(posts, svc)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.processPendingAuditorPosts(ctx)
+
+	if svc.uploadCnt != 0 {
+		t.Fatalf("exhausted round must not start new uploads, got %d", svc.uploadCnt)
 	}
 }

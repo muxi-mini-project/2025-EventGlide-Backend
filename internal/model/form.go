@@ -32,9 +32,11 @@ type AuditorForm struct {
 }
 
 func (af *AuditorForm) AfterUpdate(tx *gorm.DB) (err error) {
-	// 帖子不审核：审核结论不再回写帖子状态。否则部署时已在审核中的帖子被回填为 pass 后，
-	// 平台迟到的 reject 回调会把它重新置为隐藏，与"帖子不审核"矛盾。
-	// 非活动表单一律不同步活动：ParkAsPending 之类的条件更新不加载整行，hook 收到的是零值表单
+	if af.Subject == SubjectPost {
+		return af.syncPostChecking(tx)
+	}
+
+	// 非活动/帖子表单一律不同步目标行：ParkAsPending 之类的条件更新不加载整行，hook 收到的是零值表单
 	// （Subject 为空），若按 activity_id=0 去改活动会误伤无关数据。
 	if af.Subject != SubjectActivity {
 		return nil
@@ -84,6 +86,48 @@ func (af *AuditorForm) AfterUpdate(tx *gorm.DB) (err error) {
 		`, af.ActivityId)
 	}
 
+	return nil
+}
+
+// syncPostChecking 把审核结论写回帖子。
+// 与活动同口径：平台在通过/不通过两个方向都是权威源，改判要跟随（驳回即下架、改判通过即恢复），
+// 乱序回调由回调入口的平台回查兜住（见 callbackAuditor.updatePostStatus）。
+// 平台把表单重置为 pending 不会走到这里：回调入口对该情况只做重推或关闭表单，不写帖子状态，
+// 因为帖子没有重送流程，退回审核中只会让已发布内容无谓消失。
+func (af *AuditorForm) syncPostChecking(tx *gorm.DB) error {
+	var query string
+	switch af.Status {
+	case StancePass:
+		query = `UPDATE post SET is_checking = 'pass' WHERE id = ? AND is_checking IN ('checking','reject')`
+	case StanceReject:
+		query = `UPDATE post SET is_checking = 'reject' WHERE id = ? AND is_checking IN ('checking','pass')`
+	default:
+		return nil
+	}
+
+	update := tx.Exec(query, af.ActivityId)
+	if update.Error != nil {
+		log.Printf("auditorform AfterUpdate error when setting post is_checking=%s (form=%d post=%d): %v", af.Status, af.Id, af.ActivityId, update.Error)
+		return update.Error
+	}
+	if update.RowsAffected > 0 {
+		log.Printf("auditorform AfterUpdate: post %d is_checking -> %s (form=%d)", af.ActivityId, af.Status, af.Id)
+		return nil
+	}
+
+	// 命中 0 行：帖子已删（正常，删除后不再需要结论）或与平台结论不一致（需人工关注）。
+	// 查一次当前状态区分两者，后者告警，否则这类分歧只能靠用户投诉发现。
+	var cur string
+	if qerr := tx.Model(&Post{}).Select("COALESCE(is_checking, '')").Where("id = ?", af.ActivityId).Scan(&cur).Error; qerr != nil {
+		// 读不到帖子状态就分不清"帖子已删"与"结论没落库"，返回错误让整条结论回滚：
+		// 宁可平台重试/对账下一轮再来，也不能留下"表单已通过、帖子没动"的分歧。
+		log.Printf("auditorform AfterUpdate WARN: form(id=%d) status=%s subject=%s post=%d saved, but failed to load post status: %v", af.Id, af.Status, af.Subject, af.ActivityId, qerr)
+		return qerr
+	}
+	if cur == "" || cur == af.Status {
+		return nil
+	}
+	log.Printf("auditorform AfterUpdate WARN: form(id=%d) status=%s subject=%s post=%d saved, but post is_checking=%q (expected %s)", af.Id, af.Status, af.Subject, af.ActivityId, cur, af.Status)
 	return nil
 }
 

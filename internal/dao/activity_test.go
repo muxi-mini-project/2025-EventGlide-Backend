@@ -54,7 +54,7 @@ func newActDaoViaConfForTest(t *testing.T, effect string) (*ActDao, sqlmock.Sqlm
 
 	gdb, mock := newActGormForTest(t)
 	cfg := &config.Conf{}
-	cfg.Auditor.Effect = effect
+	cfg.Auditor.Effect = config.AuditorEffect{Activity: effect, Post: effect}
 	return NewActDao(gdb, cfg, logger.NewLoggerSet()), mock
 }
 
