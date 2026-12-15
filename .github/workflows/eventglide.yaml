@@ -37,6 +37,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
       - name: Check swagger docs are up to date
         run: |
           # 与 go.mod 保持同一版本，避免生成结果因版本漂移产生假差异
