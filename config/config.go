@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -284,8 +285,10 @@ func validateSecret(name, value string, minLen int) error {
 	return nil
 }
 
+const nacosCacheDir = "./data/configCache"
+
 func getConfigFromNacos(env string) (string, error) {
-	server, port, namespace, user, pass, group, dataId, err := parseNacosDSN(env)
+	server, port, namespace, user, pass, group, dataId, scheme, err := parseNacosDSN(env)
 	if err != nil {
 		return "", err
 	}
@@ -301,8 +304,16 @@ func getConfigFromNacos(env string) (string, error) {
 		{
 			IpAddr: server,
 			Port:   port,
-			Scheme: "http",
+			Scheme: scheme,
 		},
+	}
+
+	// 缓存目录与其中的配置文件仅当前用户可访问，避免配置明文被其他本地用户读取。
+	if err := os.MkdirAll(nacosCacheDir, 0o700); err != nil {
+		return "", fmt.Errorf("nacos cache dir init failed: %w", err)
+	}
+	if err := restrictCachePerms(nacosCacheDir); err != nil {
+		log.Printf("收紧 Nacos 缓存权限失败: %v", err)
 	}
 
 	clientConfig := constant.ClientConfig{
@@ -311,7 +322,7 @@ func getConfigFromNacos(env string) (string, error) {
 		Password:            pass,
 		TimeoutMs:           5000,
 		NotLoadCacheAtStart: true,
-		CacheDir:            "./data/configCache",
+		CacheDir:            nacosCacheDir,
 	}
 
 	configClient, err := clients.CreateConfigClient(map[string]interface{}{
@@ -330,13 +341,30 @@ func getConfigFromNacos(env string) (string, error) {
 		return "", fmt.Errorf("nacos get config failed: %w", err)
 	}
 
+	if err := restrictCachePerms(nacosCacheDir); err != nil {
+		log.Printf("收紧 Nacos 缓存权限失败: %v", err)
+	}
+
 	if strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("nacos returned empty config content")
 	}
 	return content, nil
 }
 
-func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, group, dataId string, err error) {
+// restrictCachePerms 收紧 Nacos 本地缓存目录与文件权限（目录 0700、文件 0600）。
+func restrictCachePerms(root string) error {
+	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return os.Chmod(path, 0o700)
+		}
+		return os.Chmod(path, 0o600)
+	})
+}
+
+func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, group, dataId, scheme string, err error) {
 	dsn := os.Getenv(env)
 	if dsn == "" {
 		err = fmt.Errorf("%s 环境变量未设置", env)
@@ -381,6 +409,14 @@ func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, grou
 	pass = params.Get("password")
 	group = params.Get("group")
 	dataId = params.Get("dataId")
+	scheme = strings.ToLower(strings.TrimSpace(params.Get("scheme")))
+	if scheme == "" {
+		scheme = "http"
+	}
+	if scheme != "http" && scheme != "https" {
+		err = fmt.Errorf("%s 环境变量 scheme 非法: %s（只支持 http/https）", env, scheme)
+		return
+	}
 	return
 }
 

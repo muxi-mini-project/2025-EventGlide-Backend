@@ -13,7 +13,7 @@ import (
 func TestParseNacosDSN(t *testing.T) {
 	t.Setenv(EgConf, "127.0.0.1:8848?namespace=ns1&username=user1&password=pass1&group=grp1&dataId=cfg1")
 
-	server, port, ns, user, pass, group, dataId, err := parseNacosDSN(EgConf)
+	server, port, ns, user, pass, group, dataId, scheme, err := parseNacosDSN(EgConf)
 	if err != nil {
 		t.Fatalf("parseNacosDSN error: %v", err)
 	}
@@ -32,12 +32,15 @@ func TestParseNacosDSN(t *testing.T) {
 	if group != "grp1" || dataId != "cfg1" {
 		t.Fatalf("group/dataId = %q/%q", group, dataId)
 	}
+	if scheme != "http" {
+		t.Fatalf("default scheme = %q, want http", scheme)
+	}
 }
 
 func TestParseNacosDSNDefaults(t *testing.T) {
 	t.Setenv(EgConf, "nacos.example.com")
 
-	server, port, ns, _, _, group, dataId, err := parseNacosDSN(EgConf)
+	server, port, ns, _, _, group, dataId, scheme, err := parseNacosDSN(EgConf)
 	if err != nil {
 		t.Fatalf("parseNacosDSN error: %v", err)
 	}
@@ -53,11 +56,14 @@ func TestParseNacosDSNDefaults(t *testing.T) {
 	if group != "" || dataId != "" {
 		t.Fatalf("empty group/dataId = %q/%q", group, dataId)
 	}
+	if scheme != "http" {
+		t.Fatalf("default scheme = %q, want http", scheme)
+	}
 }
 
 func TestParseNacosDSNMissingEnv(t *testing.T) {
 	t.Setenv(EgConf, "")
-	if _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil {
+	if _, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil {
 		t.Fatal("expected error when env missing")
 	}
 }
@@ -358,5 +364,41 @@ func TestValidateConfSecretsAllowsPIIEnvFallback(t *testing.T) {
 	t.Setenv("EG_PII_KEY", "")
 	if err := validateConfSecrets(c); err == nil {
 		t.Fatal("piiKey 与环境变量都缺失时应校验失败")
+	}
+}
+
+func TestParseNacosDSNScheme(t *testing.T) {
+	t.Setenv(EgConf, "nacos.example.com:8848?dataId=cfg&scheme=HTTPS")
+	if _, _, _, _, _, _, _, scheme, err := parseNacosDSN(EgConf); err != nil {
+		t.Fatalf("parseNacosDSN error: %v", err)
+	} else if scheme != "https" {
+		t.Fatalf("scheme = %q, want https", scheme)
+	}
+
+	t.Setenv(EgConf, "nacos.example.com?dataId=cfg&scheme=ftp")
+	if _, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil {
+		t.Fatal("非法 scheme 应报错")
+	}
+}
+
+func TestRestrictCachePerms(t *testing.T) {
+	root := t.TempDir()
+	sub := root + "/config"
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := sub + "/app"
+	if err := os.WriteFile(file, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restrictCachePerms(root); err != nil {
+		t.Fatalf("restrictCachePerms error: %v", err)
+	}
+	if fi, err := os.Stat(sub); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %o, err=%v, want 0700", fi.Mode().Perm(), err)
+	}
+	if fi, err := os.Stat(file); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %o, err=%v, want 0600", fi.Mode().Perm(), err)
 	}
 }
