@@ -59,8 +59,11 @@ jobs:
             exit 1
           fi
 
-      - name: Build
-        run: go build -v ./...
+      - name: Build (CGO disabled)
+        run: CGO_ENABLED=0 GOOS=linux go build -v ./...
+
+      - name: Check Dockerfile
+        run: docker build --check .
 
       - name: Test
         env: 

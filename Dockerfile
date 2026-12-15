@@ -17,7 +17,7 @@ RUN go mod download
 
 # 拷贝源码后直接构建，不执行 go mod tidy 避免依赖漂移
 COPY . .
-RUN GO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o app .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o app .
 
 # 第二阶段：构建最终镜像
 FROM alpine:3.24
@@ -46,8 +46,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 
 # 最终阶段只复制编译好的二进制，避免源码与 git 历史进入发布镜像
-COPY --from=builder --chown=app:app /app/app ./app
-RUN mkdir -p /app/log /app/data && chown -R app:app /app
+COPY --from=builder /app/app ./app
+RUN mkdir -p /app/log /app/data && chown -R app:app /app/log /app/data
 
 # 以非 root 用户运行
 USER app
@@ -59,4 +59,4 @@ ENV PORT=${PORT}
 EXPOSE ${PORT}
 
 # 启动用户服务
-CMD ["./app","--config","/app/config/conf.yaml"]
+CMD ["./app"]
