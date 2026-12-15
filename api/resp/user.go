@@ -11,12 +11,12 @@ type LoginResp struct {
 }
 
 type UserInfoResp struct {
-	College  string `json:"college"`
-	Id       int    `json:"Id"`
-	Sid      string `json:"studentId"`
+	College  string `json:"college,omitempty"`
+	Id       int    `json:"Id,omitempty"`
+	Sid      string `json:"studentId,omitempty"`
 	Username string `json:"username"`
 	Avatar   string `json:"avatar"`
-	School   string `json:"school"`
+	School   string `json:"school,omitempty"`
 }
 
 type UserInfo struct {
