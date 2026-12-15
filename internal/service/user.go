@@ -15,6 +15,7 @@ import (
 	"github.com/raiki02/EG/pkg/safe"
 	"github.com/raiki02/EG/tools"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 var _ UserServiceHdl = &UserService{}
@@ -457,7 +458,12 @@ func (us *UserService) VerifyUser(ctx context.Context, studentId string, realNam
 			us.l.Error("VerifyUser: real_name decrypt failed, data corruption", zap.Error(err), zap.String("studentId", studentId))
 			return false, errs.ErrInternal.Wrap(err)
 		}
-		return false, errs.ErrUserNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// 用户不存在与姓名不匹配返回同一错误，避免被用作学号存在性/真名枚举 oracle。
+			return false, errs.ErrRealNameMismatch
+		}
+		us.l.Error("VerifyUser: query user failed", zap.Error(err))
+		return false, errs.ErrInternal.Wrap(err)
 	}
 	if string(user.RealName) != realName {
 		return false, errs.ErrRealNameMismatch
