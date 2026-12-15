@@ -1,5 +1,5 @@
 # 第一阶段：构建 Go 应用
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # 设置 Go 代理为七牛云的代理
 ENV GOPROXY=https://goproxy.cn,direct
