@@ -17,6 +17,34 @@ var (
 	UserClaimsKey userClaims
 )
 
+// HTTPStatusForError 把业务错误映射到语义化 HTTP 状态码，响应体仍保留业务码与文案。
+func HTTPStatusForError(err error) int {
+	var e *errorx.Error
+	if errors.As(err, &e) {
+		switch e.Code {
+		case errs.InternalError,
+			errs.ActivityCreateFailed,
+			errs.PostCreateFailed,
+			errs.FeedListFailed,
+			errs.UploadFormFailed,
+			errs.CreateFormFailed:
+			return http.StatusInternalServerError
+		case errs.Unauthorized, errs.JWTExpired, errs.JWTInvalid, errs.TokenExpired:
+			return http.StatusUnauthorized
+		case errs.Forbidden:
+			return http.StatusForbidden
+		case errs.NotFound:
+			return http.StatusNotFound
+		// 10429 为限流业务码（errs.RateLimited），映射为 429 便于客户端与网关识别。
+		case 10429:
+			return http.StatusTooManyRequests
+		default:
+			return http.StatusBadRequest
+		}
+	}
+	return http.StatusInternalServerError
+}
+
 func WrapRequest[request any](fn func(*gin.Context, request) (resp.Resp, error)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		var (
@@ -31,7 +59,7 @@ func WrapRequest[request any](fn func(*gin.Context, request) (resp.Resp, error))
 
 		res, err := fn(ctx, req)
 		if err != nil {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(err))
+			ctx.AbortWithStatusJSON(HTTPStatusForError(err), ReturnOnlyErrorResp(err))
 			return
 		}
 
@@ -48,13 +76,13 @@ func WrapRequestWithClaims[request any](fn func(*gin.Context, request, jwt.Regis
 
 		uk, ok := ctx.Get(UserClaimsKey)
 		if !ok {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(errors.New("user key not found")))
+			ctx.AbortWithStatusJSON(http.StatusUnauthorized, ReturnOnlyErrorResp(errs.ErrUnauthorized))
 			return
 		}
 
 		claim, ok := uk.(jwt.RegisteredClaims)
 		if !ok {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(errors.New("user claim is not jwt.RegisteredClaims")))
+			ctx.AbortWithStatusJSON(http.StatusUnauthorized, ReturnOnlyErrorResp(errs.ErrUnauthorized))
 			return
 		}
 
@@ -65,7 +93,7 @@ func WrapRequestWithClaims[request any](fn func(*gin.Context, request, jwt.Regis
 
 		res, err := fn(ctx, req, claim)
 		if err != nil {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(err))
+			ctx.AbortWithStatusJSON(HTTPStatusForError(err), ReturnOnlyErrorResp(err))
 			return
 		}
 
@@ -77,7 +105,7 @@ func Wrap(fn func(*gin.Context) (resp.Resp, error)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		res, err := fn(ctx)
 		if err != nil {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(err))
+			ctx.AbortWithStatusJSON(HTTPStatusForError(err), ReturnOnlyErrorResp(err))
 			return
 		}
 
@@ -89,19 +117,19 @@ func WrapWithClaims(fn func(*gin.Context, jwt.RegisteredClaims) (resp.Resp, erro
 	return func(ctx *gin.Context) {
 		uk, ok := ctx.Get(UserClaimsKey)
 		if !ok {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(errors.New("user claim is not jwt.RegisteredClaims")))
+			ctx.AbortWithStatusJSON(http.StatusUnauthorized, ReturnOnlyErrorResp(errs.ErrUnauthorized))
 			return
 		}
 
 		claim, ok := uk.(jwt.RegisteredClaims)
 		if !ok {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(errors.New("user claim is not jwt.RegisteredClaims")))
+			ctx.AbortWithStatusJSON(http.StatusUnauthorized, ReturnOnlyErrorResp(errs.ErrUnauthorized))
 			return
 		}
 		res, err := fn(ctx, claim)
 
 		if err != nil {
-			ctx.AbortWithStatusJSON(http.StatusBadRequest, ReturnOnlyErrorResp(err))
+			ctx.AbortWithStatusJSON(HTTPStatusForError(err), ReturnOnlyErrorResp(err))
 			return
 		}
 
