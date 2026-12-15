@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -192,16 +193,29 @@ const (
 	LocalConfPathEnv = "EVENTGLIDE_LOCAL_CONF"
 )
 
+// loadConfigContent 显式配置了 Nacos 时失败即中止，避免静默回退到可能过期的本地配置；
+// 未配置 Nacos 时才读取本地配置文件。
+func loadConfigContent() (string, error) {
+	if os.Getenv(EgConf) != "" {
+		content, err := getConfigFromNacos(EgConf)
+		if err != nil {
+			return "", fmt.Errorf("Nacos 配置读取失败: %w", err)
+		}
+		return content, nil
+	}
+	content, err := readLocalConfig()
+	if err != nil {
+		return "", fmt.Errorf("无法读取本地配置: %w", err)
+	}
+	return content, nil
+}
+
 func InitConf() *Conf {
 	var _ = godotenv.Load()
-	content, err := getConfigFromNacos(EgConf)
+	content, err := loadConfigContent()
 	if err != nil {
-		log.Printf("Nacos 配置读取失败，尝试本地配置: %v", err)
-		content, err = readLocalConfig()
-		if err != nil {
-			log.Fatalf("无法读取本地配置，且 Nacos 配置获取失败: %v", err)
-			return nil
-		}
+		log.Fatal(err)
+		return nil
 	}
 
 	v := viper.New()
@@ -229,6 +243,11 @@ func InitConf() *Conf {
 		}
 	}
 
+	if err := validateConfSecrets(&eg); err != nil {
+		log.Fatalf("配置密钥校验失败: %v", err)
+		return nil
+	}
+
 	encrypt.SetKey(eg.PIIKey)
 	if err := encrypt.ValidateKey(); err != nil {
 		log.Fatalf("PII 加密密钥校验失败: %v", err)
@@ -238,8 +257,60 @@ func InitConf() *Conf {
 	return &eg
 }
 
+// minSecretLen 是签名/加密密钥的最小长度（字节），低于该长度视为弱密钥。
+const minSecretLen = 32
+
+// secretPlaceholders 是示例配置与历史默认值，出现在真实配置中说明仍在使用公开密钥。
+var secretPlaceholders = map[string]struct{}{
+	"secret-key-for-jwt":      {},
+	"your-pii-encryption-key": {},
+	"muxi-secret-key":         {},
+	"apiKey":                  {},
+}
+
+// validateConfSecrets 启动时校验关键密钥强度，拒绝静默以占位符或弱密钥运行。
+func validateConfSecrets(c *Conf) error {
+	if err := validateSecret("jwt.key", c.JWT.Key, minSecretLen); err != nil {
+		return err
+	}
+	piiKey := c.PIIKey
+	if piiKey == "" {
+		piiKey = os.Getenv(encrypt.EnvKey)
+	}
+	if err := validateSecret("piiKey", piiKey, minSecretLen); err != nil {
+		return fmt.Errorf("%w；轮换 piiKey 前需先迁移历史真名密文，否则既有数据无法解密", err)
+	}
+	if strings.TrimSpace(c.Auditor.Region) == "" {
+		return fmt.Errorf("auditor.region 不能为空，审核 SDK 启动需要有效的服务地址")
+	}
+	apiKey := strings.TrimSpace(c.Auditor.ApiKey)
+	if apiKey == "" {
+		return fmt.Errorf("auditor.apiKey 不能为空，审核 SDK 启动需要有效密钥")
+	}
+	if _, bad := secretPlaceholders[apiKey]; bad {
+		return fmt.Errorf("auditor.apiKey 仍为示例占位符，必须替换为真实密钥")
+	}
+	return nil
+}
+
+func validateSecret(name, value string, minLen int) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fmt.Errorf("%s 不能为空或全空白", name)
+	}
+	if _, bad := secretPlaceholders[trimmed]; bad {
+		return fmt.Errorf("%s 仍为示例占位符，必须替换为随机密钥", name)
+	}
+	if len(trimmed) < minLen {
+		return fmt.Errorf("%s 长度不足 %d 字节（当前 %d）", name, minLen, len(trimmed))
+	}
+	return nil
+}
+
+const nacosCacheDir = "./data/configCache"
+
 func getConfigFromNacos(env string) (string, error) {
-	server, port, namespace, user, pass, group, dataId, err := parseNacosDSN(env)
+	server, port, namespace, user, pass, group, dataId, scheme, err := parseNacosDSN(env)
 	if err != nil {
 		return "", err
 	}
@@ -255,18 +326,17 @@ func getConfigFromNacos(env string) (string, error) {
 		{
 			IpAddr: server,
 			Port:   port,
-			Scheme: "http",
+			Scheme: scheme,
 		},
 	}
 
-	clientConfig := constant.ClientConfig{
-		NamespaceId:         namespace,
-		Username:            user,
-		Password:            pass,
-		TimeoutMs:           5000,
-		NotLoadCacheAtStart: true,
-		CacheDir:            "./data/configCache",
+	// 缓存目录与其中的配置文件仅当前用户可访问，避免配置明文被其他本地用户读取。
+	// 拉取前先验证真实缓存子目录和已有文件可安全读写，失败则拒绝使用该路径。
+	if err := prepareNacosCacheDir(nacosCacheDir); err != nil {
+		return "", fmt.Errorf("nacos cache dir unsafe: %w", err)
 	}
+
+	clientConfig := newNacosClientConfig(namespace, user, pass)
 
 	configClient, err := clients.CreateConfigClient(map[string]interface{}{
 		"serverConfigs": serverConfigs,
@@ -284,16 +354,147 @@ func getConfigFromNacos(env string) (string, error) {
 		return "", fmt.Errorf("nacos get config failed: %w", err)
 	}
 
+	if err := restrictCachePerms(nacosCacheDir); err != nil {
+		return "", fmt.Errorf("nacos cache perms failed: %w", err)
+	}
+
 	if strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("nacos returned empty config content")
 	}
 	return content, nil
 }
 
-func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, group, dataId string, err error) {
+// discardNacosLogger 丢弃 Nacos SDK 日志，避免 SDK 在缓存写入失败时打印完整配置内容。
+type discardNacosLogger struct{}
+
+func (discardNacosLogger) Info(...interface{})  {}
+func (discardNacosLogger) Warn(...interface{})  {}
+func (discardNacosLogger) Error(...interface{}) {}
+func (discardNacosLogger) Debug(...interface{}) {}
+
+func (discardNacosLogger) Infof(string, ...interface{})  {}
+func (discardNacosLogger) Warnf(string, ...interface{})  {}
+func (discardNacosLogger) Errorf(string, ...interface{}) {}
+func (discardNacosLogger) Debugf(string, ...interface{}) {}
+
+// newNacosClientConfig 必须把丢弃日志器放进 ClientConfig.CustomLogger：
+// CreateConfigClient 内部会以该字段重新调用 logger.InitLogger，仅改全局 logger 会被覆盖。
+func newNacosClientConfig(namespace, user, pass string) constant.ClientConfig {
+	return constant.ClientConfig{
+		NamespaceId:         namespace,
+		Username:            user,
+		Password:            pass,
+		TimeoutMs:           5000,
+		NotLoadCacheAtStart: true,
+		CacheDir:            nacosCacheDir,
+		CustomLogger:        discardNacosLogger{},
+	}
+}
+
+// prepareNacosCacheDir 校验并准备 Nacos 真实缓存目录（root/config），拒绝符号链接与非目录，
+// 清理旧缓存文件避免 SDK 在远端失败时回退旧配置，并探测目录可写。
+func prepareNacosCacheDir(root string) error {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return fmt.Errorf("create cache dir: %w", err)
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return fmt.Errorf("cache root 不是真实目录: %s", root)
+	}
+
+	cacheSub := filepath.Join(root, "config")
+	subInfo, err := os.Lstat(cacheSub)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Mkdir(cacheSub, 0o700); err != nil {
+			return fmt.Errorf("create cache subdir: %w", err)
+		}
+	} else if subInfo.Mode()&os.ModeSymlink != 0 || !subInfo.IsDir() {
+		return fmt.Errorf("cache subdir 不是真实目录: %s", cacheSub)
+	}
+
+	if err := restrictCachePerms(root); err != nil {
+		return err
+	}
+
+	// 清理旧缓存，确保远端拉取失败时 SDK 无法从本地缓存读回过期配置。
+	entries, err := os.ReadDir(cacheSub)
+	if err != nil {
+		return fmt.Errorf("read cache subdir failed: %w", err)
+	}
+	for _, entry := range entries {
+		p := filepath.Join(cacheSub, entry.Name())
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("缓存子目录包含非常规文件: %s", p)
+		}
+		if err := os.Remove(p); err != nil {
+			return fmt.Errorf("清理旧缓存失败 %s: %w", p, err)
+		}
+	}
+
+	for _, dir := range []string{root, cacheSub} {
+		f, err := os.CreateTemp(dir, ".probe-*")
+		if err != nil {
+			return fmt.Errorf("cache dir 不可写 %s: %w", dir, err)
+		}
+		name := f.Name()
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.Remove(name); err != nil {
+			return fmt.Errorf("cleanup cache probe 失败: %w", err)
+		}
+	}
+	return nil
+}
+
+// restrictCachePerms 收紧 Nacos 本地缓存目录与文件权限（目录 0700、文件 0600），
+// 明确拒绝符号链接、非常规文件以及非当前用户属主的路径，避免 chmod 跟随链接或修改他人文件。
+func restrictCachePerms(root string) error {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("缓存根路径不安全（符号链接或非目录）: %s", root)
+	}
+	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝符号链接缓存路径: %s", path)
+		}
+		if err := checkCacheOwner(info, path); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return os.Chmod(path, 0o700)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("拒绝非常规文件缓存路径: %s", path)
+		}
+		return os.Chmod(path, 0o600)
+	})
+}
+
+func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, group, dataId, scheme string, err error) {
 	dsn := os.Getenv(env)
-	if dsn == "" {
-		err = fmt.Errorf("%s 环境变量未设置", env)
+	if strings.TrimSpace(dsn) == "" {
+		err = fmt.Errorf("%s 环境变量未设置或为空白", env)
 		return
 	}
 
@@ -306,7 +507,12 @@ func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, grou
 	params := url.Values{}
 
 	if len(parts) == 2 {
-		params, _ = url.ParseQuery(parts[1])
+		var parseErr error
+		params, parseErr = url.ParseQuery(parts[1])
+		if parseErr != nil {
+			err = fmt.Errorf("%s 环境变量查询参数格式错误", env)
+			return
+		}
 	}
 
 	hostParts := strings.Split(host, ":")
@@ -335,6 +541,19 @@ func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, grou
 	pass = params.Get("password")
 	group = params.Get("group")
 	dataId = params.Get("dataId")
+	rawSchemes, hasScheme := params["scheme"]
+	if !hasScheme {
+		scheme = "http"
+	} else if len(rawSchemes) != 1 || strings.TrimSpace(rawSchemes[0]) == "" {
+		err = fmt.Errorf("%s 环境变量 scheme 为空或存在歧义", env)
+		return
+	} else {
+		scheme = strings.ToLower(strings.TrimSpace(rawSchemes[0]))
+	}
+	if scheme != "http" && scheme != "https" {
+		err = fmt.Errorf("%s 环境变量 scheme 非法（只支持 http/https）", env)
+		return
+	}
 	return
 }
 
@@ -343,10 +562,10 @@ func readLocalConfig() (string, error) {
 	if p := strings.TrimSpace(os.Getenv(LocalConfPathEnv)); p != "" {
 		candidates = append(candidates, p)
 	}
+	// 不回退到 conf-example.yaml：示例里是公开占位密钥，静默用它会以已知密钥对外服务。
 	candidates = append(candidates,
 		"./config/conf.yaml",
 		"./config/conf1.yaml",
-		"./config/conf-example.yaml",
 	)
 
 	var errs []string

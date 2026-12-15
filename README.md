@@ -149,15 +149,15 @@ go mod tidy
 
 ---
 
-### 3. 配置数据库
+### 3. 配置
 
-修改配置文件：
+把示例复制为本地配置文件 `config/conf.yaml`（已在 `.gitignore` 中忽略，不要直接修改示例文件），或通过 `EVENTGLIDE_LOCAL_CONF` 指定配置文件路径。
 
-```text
-config/conf-example.yaml
-```
+- `jwt.key`、`piiKey`（或环境变量 `EG_PII_KEY`）至少 32 字节，且不能保留示例占位符。
+- `auditor.region` 和 `auditor.apiKey` 必须填写真实值，缺失会导致启动失败。
+- 生产环境通过 `EVENTGLIDE_NACOS_CONF` 读取 Nacos 配置；配置加载失败会直接退出，不会静默回退本地配置。Nacos 默认使用 HTTP，可在 DSN 中加 `scheme=https` 启用 TLS。
 
-示例：
+示例（字段参考，实际写入 `config/conf.yaml`）：
 
 ```yaml
 mysql:
@@ -174,7 +174,7 @@ kafka:
   addr: addr
 
 jwt:
-  key: secret-key-for-jwt
+  key: secret-key-for-jwt # 至少 32 字节随机密钥，不能使用示例值
   ttl: 259200 # time to live
 
 imgbed:
@@ -186,7 +186,7 @@ imgbed:
 auditor:
   region: http://localhost:8080/api/v1 # 审核服务端地址（含 /remove/upload 之前的 base URL）
   hookUrl: http://localhost:8080/api/v1/auditor/webhook
-  apiKey: apiKey
+  apiKey: apiKey # 必须替换为真实密钥
   webhookPath: /api/v1/auditor/webhook
   # 审核模式：slow 先审后发 / fast 先发后审；活动与帖子分别配置，缺省各按默认
   # （活动 slow、帖子 fast）。只写一个标量（effect: slow）时只作用于活动，帖子仍是先发后审。
