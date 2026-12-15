@@ -2284,7 +2284,8 @@
             "type": "object",
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "labelform": {
                     "$ref": "#/definitions/req.CreateDraftLabel"
@@ -2296,7 +2297,8 @@
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },
@@ -2365,7 +2367,8 @@
             ],
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "labelform": {
                     "$ref": "#/definitions/req.CreateActLabel"
@@ -2377,7 +2380,8 @@
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },
@@ -2390,7 +2394,8 @@
             ],
             "properties": {
                 "content": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 1000
                 },
                 "parentId": {
                     "type": "string"
@@ -2445,7 +2450,8 @@
             "type": "object",
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "showImg": {
                     "type": "array",
@@ -2454,7 +2460,8 @@
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },
@@ -2462,7 +2469,8 @@
             "type": "object",
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "showImg": {
                     "type": "array",
@@ -2471,7 +2479,8 @@
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },

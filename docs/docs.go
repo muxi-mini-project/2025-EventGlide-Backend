@@ -2292,7 +2292,8 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "labelform": {
                     "$ref": "#/definitions/req.CreateDraftLabel"
@@ -2304,7 +2305,8 @@ const docTemplate = `{
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },
@@ -2373,7 +2375,8 @@ const docTemplate = `{
             ],
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "labelform": {
                     "$ref": "#/definitions/req.CreateActLabel"
@@ -2385,7 +2388,8 @@ const docTemplate = `{
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },
@@ -2398,7 +2402,8 @@ const docTemplate = `{
             ],
             "properties": {
                 "content": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 1000
                 },
                 "parentId": {
                     "type": "string"
@@ -2453,7 +2458,8 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "showImg": {
                     "type": "array",
@@ -2462,7 +2468,8 @@ const docTemplate = `{
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },
@@ -2470,7 +2477,8 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "introduce": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 2000
                 },
                 "showImg": {
                     "type": "array",
@@ -2479,7 +2487,8 @@ const docTemplate = `{
                     }
                 },
                 "title": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 100
                 }
             }
         },

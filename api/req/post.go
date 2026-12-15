@@ -3,14 +3,14 @@ package req
 import "github.com/raiki02/EG/pkg/utils"
 
 type CreatePostReq struct {
-	Title     string   `json:"title"`
-	Introduce string   `json:"introduce"`
+	Title     string   `json:"title" validate:"max=100"`
+	Introduce string   `json:"introduce" validate:"max=2000"`
 	ShowImg   []string `json:"showImg"`
 }
 
 type CreatePostDraftReq struct {
-	Title     string   `json:"title"`
-	Introduce string   `json:"introduce"`
+	Title     string   `json:"title" validate:"max=100"`
+	Introduce string   `json:"introduce" validate:"max=2000"`
 	ShowImg   []string `json:"showImg"`
 }
 
