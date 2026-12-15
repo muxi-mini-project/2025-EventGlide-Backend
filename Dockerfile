@@ -1,5 +1,5 @@
 # 第一阶段：构建 Go 应用
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # 设置 Go 代理为七牛云的代理
 ENV GOPROXY=https://goproxy.cn,direct
@@ -11,12 +11,13 @@ ARG PORT
 # 切换到 /app 目录
 WORKDIR /app
 
-# 拷贝基础文件和项目目录
-COPY . /app
-RUN go mod tidy
+# 先拷贝依赖清单利用层缓存，依赖版本完全由 go.mod/go.sum 锁定
+COPY go.mod go.sum ./
+RUN go mod download
 
-# 构建应用
-RUN GO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o app
+# 拷贝源码后直接构建，不执行 go mod tidy 避免依赖漂移
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o app .
 
 # 第二阶段：构建最终镜像
 FROM alpine:3.24
@@ -25,7 +26,9 @@ ARG Project_Name
 ARG PORT
 
 # 安装 tzdata 设置时区，显式装 ca-certificates 保证出网 TLS 校验不依赖基础镜像自带
-RUN apk add --no-cache tzdata ca-certificates
+RUN apk add --no-cache tzdata ca-certificates && \
+    addgroup -S -g 10001 app && \
+    adduser -S -D -H -u 10001 -G app app
 
 # 设置时区为 Asia/Shanghai
 RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
@@ -42,8 +45,12 @@ ENV GIN_MODE=release
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 
-# 从 builder 复制编译好的二进制文件（如果只需要二进制文件，可直接复制 app 文件）
-COPY --from=builder /app .
+# 最终阶段只复制编译好的二进制，避免源码与 git 历史进入发布镜像
+COPY --from=builder /app/app ./app
+RUN mkdir -p /app/log /app/data && chown -R app:app /app/log /app/data
+
+# 以非 root 用户运行
+USER app
 
 # 设置环境变量 PORT
 ENV PORT=${PORT}
@@ -52,4 +59,4 @@ ENV PORT=${PORT}
 EXPOSE ${PORT}
 
 # 启动用户服务
-CMD ["./app","--config","/app/config/conf.yaml"]
+CMD ["./app"]

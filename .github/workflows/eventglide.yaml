@@ -23,7 +23,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v4
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
 
       - name: Check formatting
         run: |
@@ -36,6 +36,9 @@ jobs:
 
       - name: Vet
         run: go vet ./...
+
+      - name: Govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Check swagger docs are up to date
         run: |
@@ -56,8 +59,11 @@ jobs:
             exit 1
           fi
 
-      - name: Build
-        run: go build -v ./...
+      - name: Build (CGO disabled)
+        run: CGO_ENABLED=0 GOOS=linux go build -v ./...
+
+      - name: Check Dockerfile
+        run: docker build --check .
 
       - name: Test
         env: 
