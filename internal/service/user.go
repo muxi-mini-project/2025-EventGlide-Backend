@@ -29,7 +29,7 @@ type UserServiceHdl interface {
 	UpdateUsername(context.Context, string, string) error
 	SearchUserAct(context.Context, string, string, int, int) ([]model.ActivityDetail, error)
 	SearchUserPost(context.Context, string, string, int, int) ([]model.PostDetail, error)
-	GenQINIUToken(context.Context) (string, string)
+	GenQINIUToken(context.Context, string) (string, string)
 	GetChecking(context.Context, string) ([]model.ActivityDetail, []model.PostDetail, error)
 	LoadCollectAct(ctx context.Context, studentId string, page, limit int) (*model.PaginatedActivities, error)
 	LoadCollectPost(ctx context.Context, studentId string, page, limit int) (*model.PaginatedPosts, error)
@@ -223,8 +223,8 @@ func (us *UserService) GetChecking(ctx context.Context, studentId string) ([]mod
 	return actDetails, postDetails, nil
 }
 
-func (us *UserService) GenQINIUToken(ctx context.Context) (string, string) {
-	return us.iuh.GenQINIUToken(ctx), us.iuh.ImgUrl
+func (us *UserService) GenQINIUToken(ctx context.Context, studentId string) (string, string) {
+	return us.iuh.GenQINIUToken(ctx, studentId), us.iuh.ImgUrl
 }
 
 func (us *UserService) LoadCollectAct(ctx context.Context, studentId string, page, limit int) (*model.PaginatedActivities, error) {
