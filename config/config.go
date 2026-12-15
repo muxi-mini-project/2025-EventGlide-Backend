@@ -229,6 +229,11 @@ func InitConf() *Conf {
 		}
 	}
 
+	if err := validateConfSecrets(&eg); err != nil {
+		log.Fatalf("配置密钥校验失败: %v", err)
+		return nil
+	}
+
 	encrypt.SetKey(eg.PIIKey)
 	if err := encrypt.ValidateKey(); err != nil {
 		log.Fatalf("PII 加密密钥校验失败: %v", err)
@@ -236,6 +241,47 @@ func InitConf() *Conf {
 	}
 
 	return &eg
+}
+
+// minSecretLen 是签名/加密密钥的最小长度（字节），低于该长度视为弱密钥。
+const minSecretLen = 32
+
+// secretPlaceholders 是示例配置与历史默认值，出现在真实配置中说明仍在使用公开密钥。
+var secretPlaceholders = map[string]struct{}{
+	"secret-key-for-jwt":      {},
+	"your-pii-encryption-key": {},
+	"muxi-secret-key":         {},
+	"apiKey":                  {},
+}
+
+// validateConfSecrets 启动时校验关键密钥强度，拒绝静默以占位符或弱密钥运行。
+func validateConfSecrets(c *Conf) error {
+	if err := validateSecret("jwt.key", c.JWT.Key, minSecretLen); err != nil {
+		return err
+	}
+	piiKey := c.PIIKey
+	if piiKey == "" {
+		piiKey = os.Getenv(encrypt.EnvKey)
+	}
+	if err := validateSecret("piiKey", piiKey, minSecretLen); err != nil {
+		return fmt.Errorf("%w；轮换 piiKey 前需先迁移历史真名密文，否则既有数据无法解密", err)
+	}
+	if c.Auditor.ApiKey != "" {
+		if _, bad := secretPlaceholders[c.Auditor.ApiKey]; bad {
+			return fmt.Errorf("auditor.apiKey 仍为示例占位符，必须替换为真实密钥")
+		}
+	}
+	return nil
+}
+
+func validateSecret(name, value string, minLen int) error {
+	if _, bad := secretPlaceholders[value]; bad {
+		return fmt.Errorf("%s 仍为示例占位符，必须替换为随机密钥", name)
+	}
+	if len(value) < minLen {
+		return fmt.Errorf("%s 长度不足 %d 字节（当前 %d）", name, minLen, len(value))
+	}
+	return nil
 }
 
 func getConfigFromNacos(env string) (string, error) {
@@ -343,10 +389,10 @@ func readLocalConfig() (string, error) {
 	if p := strings.TrimSpace(os.Getenv(LocalConfPathEnv)); p != "" {
 		candidates = append(candidates, p)
 	}
+	// 不回退到 conf-example.yaml：示例里是公开占位密钥，静默用它会以已知密钥对外服务。
 	candidates = append(candidates,
 		"./config/conf.yaml",
 		"./config/conf1.yaml",
-		"./config/conf-example.yaml",
 	)
 
 	var errs []string
