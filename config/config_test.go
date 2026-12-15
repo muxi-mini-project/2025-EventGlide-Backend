@@ -2,11 +2,18 @@ package config
 
 import (
 	"bytes"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nacos-group/nacos-sdk-go/clients"
+	"github.com/nacos-group/nacos-sdk-go/clients/cache"
+	"github.com/nacos-group/nacos-sdk-go/common/constant"
+	nacoslogger "github.com/nacos-group/nacos-sdk-go/common/logger"
+	"github.com/nacos-group/nacos-sdk-go/util"
 	"github.com/spf13/viper"
 )
 
@@ -293,6 +300,8 @@ func TestValidateConfSecretsRejectsWeakOrPlaceholder(t *testing.T) {
 		c := &Conf{}
 		c.JWT.Key = validKey
 		c.PIIKey = validKey
+		c.Auditor.Region = "http://localhost:8080/api/v1"
+		c.Auditor.ApiKey = "real-api-key"
 		return c
 	}
 
@@ -307,8 +316,10 @@ func TestValidateConfSecretsRejectsWeakOrPlaceholder(t *testing.T) {
 		{name: "JWT 长度不足", mutate: func(c *Conf) { c.JWT.Key = "short-key" }, wantErr: true},
 		{name: "PII 占位符", mutate: func(c *Conf) { c.PIIKey = "your-pii-encryption-key" }, wantErr: true},
 		{name: "PII 长度不足", mutate: func(c *Conf) { c.PIIKey = "short" }, wantErr: true},
+		{name: "JWT 全空白", mutate: func(c *Conf) { c.JWT.Key = strings.Repeat(" ", 32) }, wantErr: true},
 		{name: "auditor apiKey 占位符", mutate: func(c *Conf) { c.Auditor.ApiKey = "apiKey" }, wantErr: true},
-		{name: "auditor apiKey 空值放行", mutate: func(c *Conf) { c.Auditor.ApiKey = "" }, wantErr: false},
+		{name: "auditor apiKey 空值拒绝", mutate: func(c *Conf) { c.Auditor.ApiKey = "" }, wantErr: true},
+		{name: "auditor region 空值拒绝", mutate: func(c *Conf) { c.Auditor.Region = "" }, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -355,6 +366,8 @@ func TestValidateConfSecretsAllowsPIIEnvFallback(t *testing.T) {
 	validKey := strings.Repeat("a", 32)
 	c := &Conf{}
 	c.JWT.Key = validKey
+	c.Auditor.Region = "http://localhost:8080/api/v1"
+	c.Auditor.ApiKey = "real-api-key"
 
 	t.Setenv("EG_PII_KEY", validKey)
 	if err := validateConfSecrets(c); err != nil {
@@ -383,11 +396,11 @@ func TestParseNacosDSNScheme(t *testing.T) {
 
 func TestRestrictCachePerms(t *testing.T) {
 	root := t.TempDir()
-	sub := root + "/config"
+	sub := filepath.Join(root, "config")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	file := sub + "/app"
+	file := filepath.Join(sub, "app")
 	if err := os.WriteFile(file, []byte("secret"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -395,10 +408,276 @@ func TestRestrictCachePerms(t *testing.T) {
 	if err := restrictCachePerms(root); err != nil {
 		t.Fatalf("restrictCachePerms error: %v", err)
 	}
-	if fi, err := os.Stat(sub); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("dir perm = %o, err=%v, want 0700", fi.Mode().Perm(), err)
+	fi, err := os.Stat(sub)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if fi, err := os.Stat(file); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("file perm = %o, err=%v, want 0600", fi.Mode().Perm(), err)
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("dir perm = %o, want 0700", fi.Mode().Perm())
+	}
+	fi, err = os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file perm = %o, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestParseNacosDSNRejectsMalformedOrAmbiguousScheme(t *testing.T) {
+	cases := map[string]string{
+		"malformed query": "nacos.example.com:8848?password=SUPER_SECRET_VALUE&scheme=%ZZ",
+		"empty scheme":    "nacos.example.com:8848?dataId=cfg&scheme=",
+		"duplicate":       "nacos.example.com:8848?dataId=cfg&scheme=http&scheme=https",
+		"invalid":         "nacos.example.com:8848?dataId=cfg&scheme=ftp",
+	}
+	for name, dsn := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(EgConf, dsn)
+			_, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf)
+			if err == nil {
+				t.Fatalf("expected error for %q", dsn)
+			}
+			if strings.Contains(err.Error(), "SUPER_SECRET_VALUE") {
+				t.Fatalf("error 不应包含原始 DSN/密码: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestrictCachePermsRejectsSymlinks(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rootLink := filepath.Join(base, "root-link")
+	if err := os.Symlink(target, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := restrictCachePerms(rootLink); err == nil {
+		t.Fatal("根路径为符号链接时应拒绝")
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("拒绝根链接时不应修改目标权限: mode=%o", fi.Mode().Perm())
+	}
+
+	root := filepath.Join(base, "root")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childLink := filepath.Join(root, "config")
+	if err := os.Symlink(target, childLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := restrictCachePerms(root); err == nil {
+		t.Fatal("子路径为符号链接时应拒绝")
+	}
+	fi, err = os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("拒绝子链接时不应修改目标权限: mode=%o", fi.Mode().Perm())
+	}
+}
+
+func TestPrepareNacosCacheDir(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cache")
+	if err := prepareNacosCacheDir(root); err != nil {
+		t.Fatalf("prepareNacosCacheDir error: %v", err)
+	}
+	for _, dir := range []string{root, filepath.Join(root, "config")} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode = %o, want 0700", dir, fi.Mode().Perm())
+		}
+	}
+
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(base, "root-link")
+	if err := os.Symlink(target, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareNacosCacheDir(rootLink); err == nil {
+		t.Fatal("缓存根目录为符号链接时应拒绝")
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("根链接被拒绝时目标权限应保持原值: mode=%o", fi.Mode().Perm())
+	}
+
+	root2 := filepath.Join(base, "root2")
+	if err := os.Mkdir(root2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root2, "config")); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareNacosCacheDir(root2); err == nil {
+		t.Fatal("缓存 config 子目录为符号链接时应拒绝")
+	}
+	fi, err = os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("子链接被拒绝时目标权限应保持原值: mode=%o", fi.Mode().Perm())
+	}
+}
+
+func TestPrepareNacosCacheDirClearsExistingCache(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cache")
+	sub := filepath.Join(root, "config")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(sub, "stale-cache-file")
+	if err := os.WriteFile(stale, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareNacosCacheDir(root); err != nil {
+		t.Fatalf("prepareNacosCacheDir error: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("旧缓存文件应被清理，err = %v", err)
+	}
+}
+
+func captureOutput(t *testing.T, fn func()) string {
+	t.Helper()
+	oldStdout, oldStderr := os.Stdout, os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = w, w
+	defer func() {
+		os.Stdout, os.Stderr = oldStdout, oldStderr
+	}()
+	fn()
+	_ = w.Close()
+	out, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestNacosClientConfigUsesDiscardLoggerThroughSDK(t *testing.T) {
+	cfg := newNacosClientConfig("ns", "user", "pass")
+	dir := t.TempDir()
+	cfg.CacheDir = filepath.Join(dir, "cache")
+	cfg.LogDir = filepath.Join(dir, "log")
+	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := nacoslogger.GetLogger()
+	t.Cleanup(func() {
+		_ = nacoslogger.InitLogger(nacoslogger.Config{CustomLogger: old})
+	})
+
+	badDir := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(badDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var createErr error
+	out := captureOutput(t, func() {
+		_, createErr = clients.CreateConfigClient(map[string]interface{}{
+			"serverConfigs": []constant.ServerConfig{{IpAddr: "127.0.0.1", Port: 1, Scheme: "http"}},
+			"clientConfig":  cfg,
+		})
+		cache.WriteConfigToFile("probe", badDir, "SENSITIVE_CONFIG_MARKER")
+		nacoslogger.GetLogger().Errorf("sensitive %s", "SENSITIVE_CONFIG_MARKER")
+	})
+	if createErr != nil {
+		t.Fatalf("CreateConfigClient error: %v", createErr)
+	}
+	if strings.Contains(out, "SENSITIVE_CONFIG_MARKER") {
+		t.Fatalf("SDK 缓存写入失败日志不应包含配置内容: %q", out)
+	}
+	_ = filepath.WalkDir(cfg.LogDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr == nil && strings.Contains(string(data), "SENSITIVE_CONFIG_MARKER") {
+			t.Fatalf("SDK 日志文件 %s 不应包含配置内容", path)
+		}
+		return nil
+	})
+}
+
+func TestPrepareNacosCacheDirFailsWhenParentIsFile(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "file")
+	if err := os.WriteFile(parent, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareNacosCacheDir(filepath.Join(parent, "cache")); err == nil {
+		t.Fatal("缓存目录不可创建时应返回错误")
+	}
+}
+
+func TestGetConfigFromNacosDoesNotFallBackToStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	staleDir := filepath.Join("data", "configCache", "config")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(staleDir, util.GetConfigCacheKey("cfg", "GROUP", "ns"))
+	if err := os.WriteFile(stale, []byte("stale config"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EgConf, "127.0.0.1:1?dataId=cfg&group=GROUP&namespace=ns&username=u&password=p")
+
+	if _, err := getConfigFromNacos(EgConf); err == nil {
+		t.Fatal("Nacos 不可达时不应回退旧缓存成功")
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("拉取前应清理旧缓存，err = %v", err)
+	}
+}
+
+func TestLoadConfigContentNacosFailureDoesNotUseLocal(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("config", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("config", "conf.yaml"), []byte("jwt:\n  key: local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EgConf, "127.0.0.1:1?dataId=cfg&username=u&password=p")
+
+	_, err := loadConfigContent()
+	if err == nil || !strings.Contains(err.Error(), "Nacos") {
+		t.Fatalf("显式配置 Nacos 失败时不应回退本地配置，err = %v", err)
 	}
 }
