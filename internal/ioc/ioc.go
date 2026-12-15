@@ -19,7 +19,7 @@ var Provider = wire.NewSet(
 	NewInteractionSyncTask,
 	GetInteractionLogger,
 	cache.NewCache,
-	InitGinHandler,
+	InitGinHandlerWithConf,
 )
 
 // NewInteractionSyncTask 创建互动数据同步任务
