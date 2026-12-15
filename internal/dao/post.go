@@ -3,7 +3,6 @@ package dao
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/raiki02/EG/config"
 	"github.com/raiki02/EG/internal/model"
@@ -89,11 +88,11 @@ func (pd *PostDao) FindPostByName(ctx context.Context, name string, page, limit 
 	var total int64
 	offset := (page - 1) * limit
 
-	err := pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.PublicOnly()).Preload("Images").Where("title like ?", fmt.Sprintf("%%%s%%", name)).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
+	err := pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.PublicOnly()).Preload("Images").Where("title like ? ESCAPE '!'", likePattern(name)).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
 	if err != nil {
 		return nil, err
 	}
-	err = pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.PublicOnly()).Where("title like ?", fmt.Sprintf("%%%s%%", name)).Model(&model.Post{}).Count(&total).Error
+	err = pd.db.WithContext(ctx).Scopes(pd.SetEffect(), pd.PublicOnly()).Where("title like ? ESCAPE '!'", likePattern(name)).Model(&model.Post{}).Count(&total).Error
 	if err != nil {
 		return nil, err
 	}
@@ -173,11 +172,11 @@ func (pd *PostDao) FindPostByUser(ctx context.Context, sid string, keyword strin
 			return nil, err
 		}
 	} else {
-		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Preload("Images").Where("student_id = ? and title like ?", sid, fmt.Sprintf("%%%s%%", keyword)).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
+		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Preload("Images").Where("student_id = ? and title like ? ESCAPE '!'", sid, likePattern(keyword)).Order("created_at DESC").Limit(limit).Offset(offset).Find(&posts).Error
 		if err != nil {
 			return nil, err
 		}
-		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Where("student_id = ? and title like ?", sid, fmt.Sprintf("%%%s%%", keyword)).Model(&model.Post{}).Count(&total).Error
+		err = pd.db.WithContext(ctx).Scopes(pd.SetEffectForViewer(sid)).Where("student_id = ? and title like ? ESCAPE '!'", sid, likePattern(keyword)).Model(&model.Post{}).Count(&total).Error
 		if err != nil {
 			return nil, err
 		}
