@@ -58,7 +58,7 @@ func (uh *UserHandler) RegisterUserHandlers(e *gin.Engine, handlerFunc gin.Handl
 		user.Use(handlerFunc)
 		{
 			user.POST("/logout", ginx.Wrap(uh.Logout))
-			user.GET("/token/qiniu", ginx.Wrap(uh.GenQiniuToken))
+			user.GET("/token/qiniu", ginx.WrapWithClaims(uh.GenQiniuToken))
 			user.GET("/info/:id", ginx.WrapRequestWithClaims(uh.GetUserInfo))
 			user.POST("/avatar", ginx.WrapRequestWithClaims(uh.UpdateAvatar))
 			user.POST("/username", ginx.WrapRequestWithClaims(uh.UpdateUsername))
@@ -226,8 +226,8 @@ func (uh *UserHandler) SearchUserPost(ctx *gin.Context, req_ req.UserSearchReq, 
 // @Param Authorization header string true "token"
 // @Success 200 {object} resp.Resp{data=resp.ImgBedResp}
 // @Router /user/token/qiniu [get]
-func (uh *UserHandler) GenQiniuToken(ctx *gin.Context) (resp.Resp, error) {
-	token, domain := uh.us.GenQINIUToken(ctx)
+func (uh *UserHandler) GenQiniuToken(ctx *gin.Context, claims jwt.RegisteredClaims) (resp.Resp, error) {
+	token, domain := uh.us.GenQINIUToken(ctx, claims.Subject)
 	return ginx.ReturnSuccess(converter.ToImgBedResp(token, domain))
 }
 
