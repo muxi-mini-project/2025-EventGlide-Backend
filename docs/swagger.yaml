@@ -25,6 +25,7 @@ definitions:
   req.CreateActDraftReq:
     properties:
       introduce:
+        maxLength: 2000
         type: string
       labelform:
         $ref: '#/definitions/req.CreateDraftLabel'
@@ -33,6 +34,7 @@ definitions:
           type: string
         type: array
       title:
+        maxLength: 100
         type: string
     type: object
   req.CreateActLabel:
@@ -79,6 +81,7 @@ definitions:
   req.CreateActReq:
     properties:
       introduce:
+        maxLength: 2000
         type: string
       labelform:
         $ref: '#/definitions/req.CreateActLabel'
@@ -87,6 +90,7 @@ definitions:
           type: string
         type: array
       title:
+        maxLength: 100
         type: string
     required:
     - introduce
@@ -95,6 +99,7 @@ definitions:
   req.CreateCommentReq:
     properties:
       content:
+        maxLength: 1000
         type: string
       parentId:
         type: string
@@ -135,23 +140,27 @@ definitions:
   req.CreatePostDraftReq:
     properties:
       introduce:
+        maxLength: 2000
         type: string
       showImg:
         items:
           type: string
         type: array
       title:
+        maxLength: 100
         type: string
     type: object
   req.CreatePostReq:
     properties:
       introduce:
+        maxLength: 2000
         type: string
       showImg:
         items:
           type: string
         type: array
       title:
+        maxLength: 100
         type: string
     type: object
   req.DeleteCommentReq:

@@ -3,7 +3,6 @@ package dao
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/raiki02/EG/api/req"
@@ -192,11 +191,11 @@ func (ad *ActDao) FindActByUser(c context.Context, s string, keyword string, pag
 			return nil, err
 		}
 	} else {
-		err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Preload("Signers").Preload("Images").Where("student_id = ? and title like ?", s, fmt.Sprintf("%%%s%%", keyword)).Where("end_time > ?", time.Now()).Order("start_time ASC").Limit(limit).Offset(offset).Find(&as).Error
+		err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Preload("Signers").Preload("Images").Where("student_id = ? and title like ? ESCAPE '!'", s, likePattern(keyword)).Where("end_time > ?", time.Now()).Order("start_time ASC").Limit(limit).Offset(offset).Find(&as).Error
 		if err != nil {
 			return nil, err
 		}
-		err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Where("student_id = ? and title like ?", s, fmt.Sprintf("%%%s%%", keyword)).Where("end_time > ?", time.Now()).Model(&model.Activity{}).Count(&total).Error
+		err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Where("student_id = ? and title like ? ESCAPE '!'", s, likePattern(keyword)).Where("end_time > ?", time.Now()).Model(&model.Activity{}).Count(&total).Error
 		if err != nil {
 			return nil, err
 		}
@@ -215,11 +214,11 @@ func (ad *ActDao) FindActByName(c context.Context, n string, page, limit int) (*
 	var total int64
 	offset := (page - 1) * limit
 
-	err := ad.db.WithContext(c).Scopes(ad.SetEffect()).Preload("Signers").Preload("Images").Where("title like ?", fmt.Sprintf("%%%s%%", n)).Where("end_time > ?", time.Now()).Order("start_time ASC").Limit(limit).Offset(offset).Find(&as).Error
+	err := ad.db.WithContext(c).Scopes(ad.SetEffect()).Preload("Signers").Preload("Images").Where("title like ? ESCAPE '!'", likePattern(n)).Where("end_time > ?", time.Now()).Order("start_time ASC").Limit(limit).Offset(offset).Find(&as).Error
 	if err != nil {
 		return nil, err
 	}
-	err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Where("title like ?", fmt.Sprintf("%%%s%%", n)).Where("end_time > ?", time.Now()).Model(&model.Activity{}).Count(&total).Error
+	err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Where("title like ? ESCAPE '!'", likePattern(n)).Where("end_time > ?", time.Now()).Model(&model.Activity{}).Count(&total).Error
 	if err != nil {
 		return nil, err
 	}
@@ -237,11 +236,11 @@ func (ad *ActDao) FindActByDate(c context.Context, d string, page, limit int) (*
 	var total int64
 	offset := (page - 1) * limit
 
-	err := ad.db.WithContext(c).Scopes(ad.SetEffect()).Preload("Signers").Preload("Images").Where("start_time like ?", fmt.Sprintf("%%%s%%", d)).Where("end_time > ?", time.Now()).Order("start_time ASC").Limit(limit).Offset(offset).Find(&as).Error
+	err := ad.db.WithContext(c).Scopes(ad.SetEffect()).Preload("Signers").Preload("Images").Where("start_time like ? ESCAPE '!'", likePattern(d)).Where("end_time > ?", time.Now()).Order("start_time ASC").Limit(limit).Offset(offset).Find(&as).Error
 	if err != nil {
 		return nil, err
 	}
-	err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Where("start_time like ?", fmt.Sprintf("%%%s%%", d)).Where("end_time > ?", time.Now()).Model(&model.Activity{}).Count(&total).Error
+	err = ad.db.WithContext(c).Scopes(ad.SetEffect()).Where("start_time like ? ESCAPE '!'", likePattern(d)).Where("end_time > ?", time.Now()).Model(&model.Activity{}).Count(&total).Error
 	if err != nil {
 		return nil, err
 	}

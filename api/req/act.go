@@ -13,16 +13,16 @@ type ActSearchReq struct {
 }
 
 type CreateActReq struct {
-	Title     string   `json:"title" validate:"required"`
-	Introduce string   `json:"introduce" validate:"required"`
+	Title     string   `json:"title" validate:"required,max=100"`
+	Introduce string   `json:"introduce" validate:"required,max=2000"`
 	ShowImg   []string `json:"showImg"`
 
 	LabelForm CreateActLabel `json:"labelform"`
 }
 
 type CreateActDraftReq struct {
-	Title     string   `json:"title"`
-	Introduce string   `json:"introduce"`
+	Title     string   `json:"title" validate:"max=100"`
+	Introduce string   `json:"introduce" validate:"max=2000"`
 	ShowImg   []string `json:"showImg"`
 
 	LabelForm CreateDraftLabel `json:"labelform"`
