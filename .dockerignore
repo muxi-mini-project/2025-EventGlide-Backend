@@ -1,0 +1,17 @@
+.git
+.gitignore
+.dockerignore
+.env
+.idea
+.local
+.zed
+config/data
+config/conf.yaml
+config/conf1.yaml
+config/dev-conf.yml
+config/log
+log
+*.md
+*.log
+docker-compose.yml
+docker-compose.example.yml
