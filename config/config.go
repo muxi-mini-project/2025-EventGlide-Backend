@@ -265,7 +265,9 @@ func getConfigFromNacos(env string) (string, error) {
 		Password:            pass,
 		TimeoutMs:           5000,
 		NotLoadCacheAtStart: true,
-		CacheDir:            "./data/configCache",
+		// Keep remote failures visible to InitConf, which owns the local YAML fallback.
+		DisableUseSnapShot: true,
+		CacheDir:           "./data/configCache",
 	}
 
 	configClient, err := clients.CreateConfigClient(map[string]interface{}{
