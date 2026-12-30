@@ -109,6 +109,9 @@ jobs:
           load: true
           provenance: false
           tags: eventglide:ci
+          # 海外 runner 优先官方代理，国内镜像断连时仍可继续下载。
+          build-args: |
+            GOPROXY=https://proxy.golang.org|https://goproxy.cn|direct
           cache-from: type=gha,scope=eventglide
           # PR 只读主分支缓存，避免大量 PR 写入逐出生产构建缓存。
           cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project' && 'type=gha,scope=eventglide,mode=max,ignore-error=true' || '' }}
