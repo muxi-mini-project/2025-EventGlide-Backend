@@ -5,3 +5,14 @@ config/conf.yaml
 config/conf1.yaml
 log/
 app
+.idea/
+volumes/
+tmp/
+**/event-glide@@DEV@@event-glide
+**/*.log
+config/dev-conf.yml
+EG
+docker-compose.yml
+.DS_Store
+data/configCache/
+config/data/

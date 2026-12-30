@@ -3,7 +3,7 @@ set -euo pipefail
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 export PATH="$dir:$PATH"
-export PUSH_ATTEMPTS=3 PUSH_TIMEOUT=1s PUSH_RETRY_DELAY=0
+export PUSH_ATTEMPTS=3 PUSH_TIMEOUT=1s PUSH_RETRY_DELAY=0 PUSH_KILL_AFTER=1s
 export COUNT_FILE="$dir/count"
 cat > "$dir/docker" <<'MOCK'
 #!/usr/bin/env bash
@@ -17,6 +17,7 @@ case "$MODE" in
     success) exit 0 ;;
     retry) [[ "$n" -ge 2 ]] ;;
     timeout) if [[ "$n" -eq 1 ]]; then sleep 10; fi ;;
+    ignore-term) if [[ "$n" -eq 1 ]]; then trap '' TERM; sleep 10; fi ;;
     failure) exit 1 ;;
     *) exit 2 ;;
 esac
@@ -32,6 +33,10 @@ bash "$script" example/image:test
 [[ $(cat "$COUNT_FILE") == 2 ]]
 rm "$COUNT_FILE"
 export MODE=timeout
+bash "$script" example/image:test
+[[ $(cat "$COUNT_FILE") == 2 ]]
+rm "$COUNT_FILE"
+export MODE=ignore-term
 bash "$script" example/image:test
 [[ $(cat "$COUNT_FILE") == 2 ]]
 rm "$COUNT_FILE"

@@ -110,7 +110,8 @@ jobs:
           provenance: false
           tags: eventglide:ci
           cache-from: type=gha,scope=eventglide
-          cache-to: type=gha,scope=eventglide,mode=max,ignore-error=true
+          # PR 只读主分支缓存，避免大量 PR 写入逐出生产构建缓存。
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project' && 'type=gha,scope=eventglide,mode=max,ignore-error=true' || '' }}
 
       - name: Check runtime image
         run: |
@@ -146,8 +147,8 @@ jobs:
               echo "Login succeeded on attempt $i!"
               break
             else
-              echo "Login attempt $i failed, retrying in 5 seconds..."
-              sleep 5
+              echo "Login attempt $i failed"
+              if ((i < 5)); then sleep 5; fi
             fi
           done
           if [[ "$success" != "true" ]]; then
