@@ -21,7 +21,7 @@ jobs:
           length: 7
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'
 
@@ -65,19 +65,23 @@ jobs:
         run: go test -v ./...
 
   build:
-    # 限定主仓库，避免 fork 同步 master 时误触发发布（fork 无 secrets，构建会失败）
-    if : github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
+    # PR 也构建并检查镜像，但只允许主仓库 master push 上传。
     runs-on: ubuntu-latest
-    # 跨国推送镜像偶发卡死，设置上限避免无限挂起。
-    timeout-minutes: 30
+    timeout-minutes: 55
     needs:
       - test
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test bounded publish retries
+        run: bash scripts/test-push-image.sh
 
       # 限制 Docker 并发上传连接数，集中带宽，避免多连接争抢导致丢包。
       - name: Configure Docker
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
         run: |
           set -euo pipefail
           sudo bash -c 'cat > /etc/docker/daemon.json <<EOF
@@ -86,10 +90,46 @@ jobs:
           }
           EOF'
           sudo systemctl restart docker
+          # 与 Fresh 一致：尽力改善高延迟链路，不依赖内核一定支持 BBR。
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+          sudo modprobe tcp_bbr 2>/dev/null || true
+          sudo sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+          sudo sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        timeout-minutes: 15
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: eventglide:ci
+          cache-from: type=gha,scope=eventglide
+          # PR 只读主分支缓存，避免大量 PR 写入逐出生产构建缓存。
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project' && 'type=gha,scope=eventglide,mode=max,ignore-error=true' || '' }}
+
+      - name: Check runtime image
+        run: |
+          docker image inspect eventglide:ci --format '{{.Size}} bytes'
+          docker run --rm --entrypoint sh eventglide:ci -ec '
+            test -x /app/app
+            test -f /app/config/conf-example.yaml
+            test ! -e /app/go.mod
+            test ! -e /app/.git
+            test -s /etc/ssl/certs/ca-certificates.crt
+            command -v wget >/dev/null
+          '
 
       # docker/login-action 只执行一次 docker login，登录会 ping <registry>/v2/，
       # 跨国网络抖动时连接被 reset 会直接判整个 job 失败，故自行重试。
       - name: Login to Docker
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
+        timeout-minutes: 5
         env:
           REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
           REGISTRY_USER: ${{ secrets.ALIYUN_USERNAME }}
@@ -99,7 +139,7 @@ jobs:
           success=false
           for i in {1..5}; do
             echo "Login attempt $i/5..."
-            if printf '%s' "$REGISTRY_PASSWORD" | docker login \
+            if printf '%s' "$REGISTRY_PASSWORD" | timeout --kill-after=5s 45s docker login \
               --username="$REGISTRY_USER" \
               --password-stdin \
               "$REGISTRY"; then
@@ -107,8 +147,8 @@ jobs:
               echo "Login succeeded on attempt $i!"
               break
             else
-              echo "Login attempt $i failed, retrying in 5 seconds..."
-              sleep 5
+              echo "Login attempt $i failed"
+              if ((i < 5)); then sleep 5; fi
             fi
           done
           if [[ "$success" != "true" ]]; then
@@ -116,48 +156,15 @@ jobs:
             exit 1
           fi
 
-      - name: Build And Push
+      - name: Publish image with bounded retries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
+        timeout-minutes: 27
         env:
           TAG: ${{ secrets.ALIYUN_REGISTRY }}/${{ secrets.ALIYUN_NAMESPACE }}/${{ secrets.ALIYUN_REGISTRY_NAME }}:${{ needs.test.outputs.id }}
         run: |
           set -euo pipefail
-
-          # 禁用 IPv6，避免跨国路由解析异常
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
-
-          # 使用宿主机原生 Docker 构建镜像
-          echo "Building image $TAG..."
-          docker build -t "$TAG" -f ./Dockerfile .
-
-          # 伪造 TTY 环境运行 docker push，使进度条在 GitHub Actions 中实时输出
-          push_with_progress() {
-            if command -v python3 >/dev/null 2>&1; then
-              python3 -c 'import pty, sys; sys.exit(pty.spawn(["docker", "push", sys.argv[1]]))' "$TAG"
-            else
-              docker push "$TAG"
-            fi
-          }
-
-          # 针对跨国网络波动增加最多 5 次重试
-          echo "Pushing image $TAG to Aliyun..."
-          success=false
-          for i in {1..5}; do
-            echo "Push attempt $i/5..."
-            if push_with_progress; then
-              success=true
-              echo "Push succeeded on attempt $i!"
-              break
-            else
-              echo "Push attempt $i failed, retrying in 5 seconds..."
-              sleep 5
-            fi
-          done
-
-          if [[ "$success" != "true" ]]; then
-            echo "ERROR: Failed to push image after 5 attempts due to network issues." >&2
-            exit 1
-          fi
+          docker tag eventglide:ci "$TAG"
+          bash scripts/push-image.sh "$TAG"
 
   deploy:
     # 限定主仓库，避免 fork 同步 master 时误触发发布（fork 无 secrets，构建会失败）
