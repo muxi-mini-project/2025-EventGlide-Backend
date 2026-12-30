@@ -1,8 +1,10 @@
 # 第一阶段：构建 Go 应用
 FROM golang:1.27.3-alpine AS builder
 
-# 设置 Go 代理为七牛云的代理
-ENV GOPROXY=https://goproxy.cn,direct
+# 本地默认国内代理优先；| 表示任意错误（含超时/断连）均尝试下一来源。
+# CI 可以通过 build-arg 调整优先级，不改变 Go checksum 校验。
+ARG GOPROXY=https://goproxy.cn|https://proxy.golang.org|direct
+ENV GOPROXY=${GOPROXY}
 
 # 声明构建参数，并赋值给环境变量
 ARG Project_Name
