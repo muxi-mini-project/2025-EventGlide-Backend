@@ -1,5 +1,5 @@
 # 第一阶段：构建 Go 应用
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # 本地默认国内代理优先；| 表示任意错误（含超时/断连）均尝试下一来源。
 # CI 可以通过 build-arg 调整优先级，不改变 Go checksum 校验。
@@ -28,7 +28,9 @@ ARG Project_Name
 ARG PORT
 
 # 安装 tzdata 设置时区，显式装 ca-certificates 保证出网 TLS 校验不依赖基础镜像自带
-RUN apk add --no-cache tzdata ca-certificates
+RUN apk add --no-cache tzdata ca-certificates && \
+    addgroup -S -g 10001 app && \
+    adduser -S -D -H -u 10001 -G app app
 
 # 设置时区为 Asia/Shanghai
 RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
@@ -48,6 +50,8 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
 # 仅打包运行所需的程序与示例配置，避免把源码、Git 历史和本地配置推到仓库。
 COPY --from=builder /app/app ./app
 COPY --from=builder /app/config/conf-example.yaml ./config/conf-example.yaml
+RUN mkdir -p /app/log /app/data && chown -R app:app /app/log /app/data
+USER app
 
 # 设置环境变量 PORT
 ENV PORT=${PORT}
@@ -56,4 +60,4 @@ ENV PORT=${PORT}
 EXPOSE ${PORT}
 
 # 启动用户服务
-CMD ["./app","--config","/app/config/conf.yaml"]
+CMD ["./app"]

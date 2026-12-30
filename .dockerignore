@@ -16,3 +16,10 @@ docker-compose.yml
 .DS_Store
 data/configCache/
 config/data/
+.gitignore
+.dockerignore
+.local
+.zed
+config/log
+*.md
+docker-compose.example.yml
