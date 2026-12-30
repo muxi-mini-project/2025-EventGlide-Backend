@@ -223,6 +223,7 @@ func TestWrapRequestKeepsInternalError(t *testing.T) {
 		err  error
 	}{
 		{name: "plain error", err: errors.New("db down")},
+		{name: "wrapped internal error", err: errs.ErrInternal.Wrap(errors.New("db down"))},
 		{name: "io eof from service", err: io.EOF},
 		{name: "json syntax error from service", err: &json.SyntaxError{Offset: 1}},
 	}
@@ -234,9 +235,43 @@ func TestWrapRequestKeepsInternalError(t *testing.T) {
 			})
 
 			w := serve(t, http.MethodPost, "/x", "/x", handler, `{"title":"x"}`)
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", w.Code)
+			}
 			got := decodeResp(t, w)
 			if got.Code != errs.InternalError || got.Msg != "服务器错误" {
 				t.Fatalf("resp = %+v, want internal error", got)
+			}
+		})
+	}
+}
+
+func TestHTTPStatusForError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "internal", err: errs.ErrInternal.Wrap(errors.New("db down")), want: http.StatusInternalServerError},
+		{name: "plain error", err: errors.New("db down"), want: http.StatusInternalServerError},
+		{name: "unauthorized", err: errs.ErrUnauthorized, want: http.StatusUnauthorized},
+		{name: "jwt expired", err: errs.ErrJWTExpired, want: http.StatusUnauthorized},
+		{name: "jwt invalid", err: errs.ErrJWTInvalid, want: http.StatusUnauthorized},
+		{name: "token expired", err: errs.ErrTokenExpired, want: http.StatusUnauthorized},
+		{name: "forbidden", err: errs.ErrForbidden, want: http.StatusForbidden},
+		{name: "not found", err: errs.ErrNotFound, want: http.StatusNotFound},
+		{name: "rate limited", err: errorx.New(10429, "请求过于频繁"), want: http.StatusTooManyRequests},
+		{name: "domain not found keeps 400", err: errorx.New(errs.ActivityNotFound, "活动不存在"), want: http.StatusBadRequest},
+		{name: "activity create failed", err: errs.ErrActivityCreateFailed, want: http.StatusInternalServerError},
+		{name: "post create failed", err: errs.ErrPostCreateFailed, want: http.StatusInternalServerError},
+		{name: "feed list failed", err: errs.ErrFeedListFailed, want: http.StatusInternalServerError},
+		{name: "upload form failed", err: errs.ErrUploadFormFailed, want: http.StatusInternalServerError},
+		{name: "create form failed", err: errs.ErrCreateFormFailed, want: http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := HTTPStatusForError(tt.err); got != tt.want {
+				t.Fatalf("HTTPStatusForError(%v) = %d, want %d", tt.err, got, tt.want)
 			}
 		})
 	}
