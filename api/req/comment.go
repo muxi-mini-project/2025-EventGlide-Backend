@@ -7,7 +7,7 @@ type DeleteCommentReq struct {
 }
 
 type CreateCommentReq struct {
-	Content  string            `json:"content" validate:"required"`
+	Content  string            `json:"content" validate:"required,max=1000"`
 	ParentID utils.SnowflakeID `json:"parentId" validate:"required" swaggertype:"string"`
 	Subject  string            `json:"subject" validate:"required"`
 }
