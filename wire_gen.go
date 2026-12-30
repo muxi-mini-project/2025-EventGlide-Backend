@@ -27,9 +27,8 @@ import (
 // Injectors from wire.go:
 
 func InitApp() *server.Server {
-	engine := ioc.InitGinHandler()
-	cors := middleware.NewCors(engine)
 	conf := config.InitConf()
+	engine := ioc.InitGinHandlerWithConf(conf)
 	db := ioc.InitDB(conf)
 	loggerSet := logger.NewLoggerSet()
 	userDao := dao.NewUserDao(db, loggerSet)
@@ -66,7 +65,7 @@ func InitApp() *server.Server {
 	interactionHandler := handler.NewInteractionHandler(engine, interactionService, jwt, loggerSet)
 	callbackAuditorService := service.NewCallbackAuditor(auditorRepository, auditorService, loggerSet)
 	callbackAuditorHandler := handler.NewCallbackAuditorHandler(engine, callbackAuditorService, conf, loggerSet)
-	handlerHandler := handler.NewHandler(engine, cors, userHandler, actHandler, postHandler, commentHandler, feedHandler, interactionHandler, callbackAuditorHandler)
+	handlerHandler := handler.NewHandler(engine, userHandler, actHandler, postHandler, commentHandler, feedHandler, interactionHandler, callbackAuditorHandler)
 	auditorUploadWorker := service.NewAuditorUploadWorker(activityRepo, postRepo, userRepo, auditorService, loggerSet)
 	zapLogger := ioc.GetInteractionLogger(loggerSet)
 	interactionConsumer := mq.NewInteractionConsumer(mqHdl, interactionDao, zapLogger)

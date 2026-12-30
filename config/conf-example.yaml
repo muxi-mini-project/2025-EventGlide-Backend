@@ -11,6 +11,10 @@ redis:
 kafka:
   addr: addr
 
+# 跨域前端白名单；为空表示同源/小程序场景，不注册 CORS 中间件。
+cors:
+  allowOrigins: []
+
 jwt:
   key: secret-key-for-jwt
   ttl: 259200 # time to live

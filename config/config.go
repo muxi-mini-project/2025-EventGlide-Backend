@@ -31,6 +31,7 @@ type Conf struct {
 	Log          LogConf      `yaml:"log"`
 	ShenlongConf ShenlongConf `yaml:"shenlongConf"`
 	PIIKey       string       `yaml:"piiKey"`
+	Cors         CorsConf     `yaml:"cors"`
 }
 
 type MysqlConf struct {
@@ -177,6 +178,10 @@ type LogConf struct {
 	MaxBackups int    `yaml:"maxBackups"`
 	MaxAge     int    `yaml:"maxAge"`
 	Compress   bool   `yaml:"compress"`
+}
+
+type CorsConf struct {
+	AllowOrigins []string `yaml:"allowOrigins"`
 }
 
 type ShenlongConf struct {

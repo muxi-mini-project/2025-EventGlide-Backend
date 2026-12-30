@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -71,7 +72,11 @@ func (c *Jwt) CheckToken(ctx context.Context, token string) error {
 	id = "token:" + id
 	_, err := c.rdb.Get(ctx, id).Result()
 	if err != nil {
-		return errs.ErrJWTExpired.Wrap(err)
+		if errors.Is(err, redis.Nil) {
+			return errs.ErrJWTExpired.Wrap(err)
+		}
+		// 会话存储故障不能当作 token 过期返回 401，否则客户端可能误登出。
+		return errs.ErrInternal.Wrap(err)
 	}
 	// 滑动续期：每次有效请求重置 TTL，活跃用户不掉线
 	if err := c.rdb.Expire(ctx, id, setTTL(c.cfg)).Err(); err != nil {
@@ -118,15 +123,21 @@ func (c *Jwt) WrapCheckToken() gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		token := ctx.GetHeader("Authorization")
 		if token == "" {
-			ctx.JSON(http.StatusOK, tools.ReturnMSG(errs.ErrUnauthorized.Code, "token is empty", nil))
-			ctx.Abort()
+			ctx.AbortWithStatusJSON(http.StatusUnauthorized, tools.ReturnMSG(errs.ErrUnauthorized.Code, "token is empty", nil))
 			return
 		}
 		reqCtx := ctx.Request.Context()
 		err := c.CheckToken(reqCtx, token)
 		if err != nil {
-			ctx.JSON(http.StatusOK, tools.ReturnMSG(errs.ErrJWTInvalid.Code, "token is invalid", nil))
-			ctx.Abort()
+			status := ginx.HTTPStatusForError(err)
+			if status >= http.StatusInternalServerError {
+				cause := errors.Unwrap(err)
+				if cause == nil {
+					cause = err
+				}
+				logger.GetLogger("bff").Warn("check token dependency failed", zap.Error(cause))
+			}
+			ctx.AbortWithStatusJSON(status, ginx.ReturnOnlyErrorResp(err))
 			return
 		}
 		rawCtx := ctx.Request.Context()
