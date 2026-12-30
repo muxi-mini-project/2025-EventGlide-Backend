@@ -14,9 +14,9 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/joho/godotenv"
 
-	"github.com/nacos-group/nacos-sdk-go/clients"
-	"github.com/nacos-group/nacos-sdk-go/common/constant"
-	"github.com/nacos-group/nacos-sdk-go/vo"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients"
+	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
+	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"github.com/raiki02/EG/pkg/encrypt"
 	"github.com/spf13/viper"
 )
@@ -275,6 +275,7 @@ func getConfigFromNacos(env string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("nacos client init failed: %w", err)
 	}
+	defer configClient.CloseClient()
 
 	content, err := configClient.GetConfig(vo.ConfigParam{
 		DataId: dataId,
