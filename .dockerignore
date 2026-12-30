@@ -1,0 +1,7 @@
+.git
+.env
+.env.*
+config/conf.yaml
+config/conf1.yaml
+log/
+app
