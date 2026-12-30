@@ -63,6 +63,10 @@ func (r *Handler) Run() (error, func()) {
 	}
 }
 
+// RegisterSwagger 在生产模式（GIN_MODE=release）下不注册文档路由，避免对外暴露完整 API 结构。
 func (r *Handler) RegisterSwagger() {
+	if gin.Mode() == gin.ReleaseMode {
+		return
+	}
 	r.e.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 }
