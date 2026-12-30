@@ -12,11 +12,12 @@ ARG PORT
 WORKDIR /app
 
 # 拷贝基础文件和项目目录
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . /app
-RUN go mod tidy
 
 # 构建应用
-RUN GO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o app
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -ldflags='-s -w' -o app .
 
 # 第二阶段：构建最终镜像
 FROM alpine:3.24
@@ -42,8 +43,9 @@ ENV GIN_MODE=release
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 
-# 从 builder 复制编译好的二进制文件（如果只需要二进制文件，可直接复制 app 文件）
-COPY --from=builder /app .
+# 仅打包运行所需的程序与示例配置，避免把源码、Git 历史和本地配置推到仓库。
+COPY --from=builder /app/app ./app
+COPY --from=builder /app/config/conf-example.yaml ./config/conf-example.yaml
 
 # 设置环境变量 PORT
 ENV PORT=${PORT}
