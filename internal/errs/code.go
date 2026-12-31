@@ -7,6 +7,7 @@ const (
 	Unauthorized  = 10401
 	Forbidden     = 10403
 	NotFound      = 10404
+	RateLimited   = 10429
 
 	// Middleware错误
 	// 鉴权
