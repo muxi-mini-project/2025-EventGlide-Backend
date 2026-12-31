@@ -51,7 +51,7 @@ func (uh *UserHandler) enforceRateLimits(ctx *gin.Context, checks ...rateCheck) 
 
 // 始终按调用者限流；只有部署验证了真实客户端 IP，才启用共享 IP 维度。
 func (uh *UserHandler) enforceSubjectRateLimits(ctx *gin.Context, subject, ip rateCheck) error {
-	if uh.rl.ClientIPLimitsEnabled() {
+	if uh.rl.ShouldLimitClientIP(ctx.ClientIP()) {
 		return uh.enforceRateLimits(ctx, subject, ip)
 	}
 	return uh.enforceRateLimits(ctx, subject)

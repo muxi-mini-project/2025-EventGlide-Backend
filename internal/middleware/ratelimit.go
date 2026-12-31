@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ return c
 type RateLimiter struct {
 	rdb            *redis.Client
 	clientIPLimits bool
+	trustedProxies []string
 }
 
 const clientIPLimitsEnv = "EVENTGLIDE_ENFORCE_CLIENT_IP_LIMITS"
@@ -39,13 +41,30 @@ func NewRateLimiter(rdb *redis.Client) *RateLimiter {
 			panic(fmt.Errorf("%s must be a boolean: %w", clientIPLimitsEnv, err))
 		}
 	}
-	return &RateLimiter{rdb: rdb, clientIPLimits: enabled}
+	proxies, err := ParseTrustedProxies(os.Getenv(TrustedProxiesEnv))
+	if err != nil {
+		panic(err)
+	}
+	if enabled && len(proxies) == 0 {
+		panic(fmt.Errorf("%s requires verified %s", clientIPLimitsEnv, TrustedProxiesEnv))
+	}
+	return &RateLimiter{rdb: rdb, clientIPLimits: enabled, trustedProxies: proxies}
 }
 
 // ClientIPLimitsEnabled 只有运维确认真实客户端 IP 来源后才显式开启 IP
 // 聚合额度。未知反代链路下，不采信转发头，也不把反代地址当成全站配额。
 func (rl *RateLimiter) ClientIPLimitsEnabled() bool {
 	return rl != nil && rl.clientIPLimits
+}
+
+// ShouldLimitClientIP 对未解析出的客户端地址或仍指向共享可信代理的地址
+// 跳过 IP 聚合额度。学号额度不受影响；无效/缺失 XFF 不能锁定全站。
+func (rl *RateLimiter) ShouldLimitClientIP(rawIP string) bool {
+	if !rl.ClientIPLimitsEnabled() {
+		return false
+	}
+	ip := net.ParseIP(rawIP)
+	return ip != nil && !IsTrustedProxyIP(ip, rl.trustedProxies)
 }
 
 // Allow 在 window 窗口内最多放行 limit 次。Redis 异常时放行并记录告警，
@@ -92,7 +111,7 @@ func (rl *RateLimiter) ReserveLogin(ctx context.Context, ip, studentID string) (
 	}
 	keys := []string{"ratelimit:login:sid:" + studentID}
 	args := []any{60, (5 * time.Minute).Milliseconds()}
-	if rl.ClientIPLimitsEnabled() {
+	if rl.ShouldLimitClientIP(ip) {
 		keys = append(keys, "ratelimit:login:ip:"+ip, "ratelimit:login:pair:"+studentID+":"+ip)
 		args = append(args, 30, time.Minute.Milliseconds(), 10, (5 * time.Minute).Milliseconds())
 	}

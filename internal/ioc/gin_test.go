@@ -82,7 +82,7 @@ func TestTrustedProxyOnlyUsesValidatedForwardedChain(t *testing.T) {
 }
 
 func TestRejectTrustAllProxyCIDR(t *testing.T) {
-	for _, raw := range []string{"0.0.0.0/0", "::/0"} {
+	for _, raw := range []string{"*", "0.0.0.0/0", "::/0", "nginx"} {
 		t.Run(raw, func(t *testing.T) {
 			defer func() {
 				if recover() == nil {
@@ -91,5 +91,18 @@ func TestRejectTrustAllProxyCIDR(t *testing.T) {
 			}()
 			_ = newGinEngineWithTrustedProxies(raw)
 		})
+	}
+}
+
+func TestConfiguredProxyDoesNotTrustDirectSpoof(t *testing.T) {
+	e := newGinEngineWithTrustedProxies("203.0.113.1/32")
+	e.GET("/ip", func(c *gin.Context) { c.String(http.StatusOK, c.ClientIP()) })
+	r := httptest.NewRequest(http.MethodGet, "/ip", nil)
+	r.RemoteAddr = "192.0.2.1:5678"
+	r.Header.Set("X-Forwarded-For", "198.51.100.7")
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, r)
+	if got := w.Body.String(); got != "192.0.2.1" {
+		t.Fatalf("direct untrusted peer spoof accepted: %q", got)
 	}
 }

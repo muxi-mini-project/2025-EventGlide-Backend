@@ -130,3 +130,23 @@ func TestSubjectRateLimitsUnknownSharedPeer(t *testing.T) {
 		t.Fatal("IP-only quota was created with unknown peer")
 	}
 }
+
+func TestSubjectRateLimitsEnabledForResolvedClients(t *testing.T) {
+	t.Setenv("EVENTGLIDE_ENFORCE_CLIENT_IP_LIMITS", "true")
+	t.Setenv(middleware.TrustedProxiesEnv, "203.0.113.1/32")
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	uh := &UserHandler{rl: middleware.NewRateLimiter(rdb)}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/user/verify", nil)
+	c.Request.RemoteAddr = "192.0.2.1:1234"
+	c.Request.Header.Set("X-Forwarded-For", "")
+	ip := rateCheck{key: "verify:ip:192.0.2.1", limit: 1, window: time.Minute}
+	if err := uh.enforceSubjectRateLimits(c, rateCheck{key: "verify:sub:a", limit: 1, window: time.Hour}, ip); err != nil {
+		t.Fatal(err)
+	}
+	if err := uh.enforceSubjectRateLimits(c, rateCheck{key: "verify:sub:b", limit: 1, window: time.Hour}, ip); !errors.Is(err, errs.ErrRateLimited) {
+		t.Fatalf("verified client IP quota should apply: %v", err)
+	}
+}

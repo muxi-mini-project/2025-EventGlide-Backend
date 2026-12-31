@@ -232,7 +232,8 @@ docker-compose up -d
   不配置时忽略客户端可伪造的转发头，禁止信任整个公网；
   仅在反代覆盖或安全追加真实来源至 X-Forwarded-For，
   且客户端无法直接冒充可信反代的部署下配置。勿盲目信任 Docker 网段。
-- `EVENTGLIDE_ENFORCE_CLIENT_IP_LIMITS=true`：确认 `ClientIP` 为真实来源后开启。
+  例如将已确认的单个反代地址配置为 /32（IPv4）或 /128（IPv6）。
+- `EVENTGLIDE_ENFORCE_CLIENT_IP_LIMITS=true`：必须同时配置非空、有效的 `EVENTGLIDE_TRUSTED_PROXIES`，确认 `ClientIP` 为真实来源后开启。未配置可信代理时开启会拒绝启动；如果具体请求的客户端地址仍为代理本身，则该请求只启用学号额度。
   登录每 IP 30 次 / 分钟、每学号+IP 10 次 / 5 分钟，并保留学号全局 60 次 / 5 分钟；
   验证和用户信息接口也启用其 IP 维度。
 
