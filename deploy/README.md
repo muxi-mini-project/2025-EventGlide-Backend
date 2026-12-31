@@ -52,7 +52,8 @@ visudo -cf /etc/sudoers
 install -o root -g root -m 0644 deploy/eventglide-deploy.sshd.conf /etc/ssh/sshd_config.d/60-eventglide-deploy.conf
 sshd -t
 systemctl reload ssh
-id eventglide-deploy
+id -nG eventglide-deploy
+stat -c '%a %U:%G %n' /root /root/eventglide /root/eventglide/.env /root/eventglide/runtime.env /root/eventglide/docker-compose.yaml /root/.docker/config.json
 ```
 
 管理员应确认 deploy 用户只有自己的组，**不能加入 docker、sudo 等高权限组**；文件
@@ -70,7 +71,7 @@ sudo -n -u eventglide-deploy sudo -n /bin/sh -c id  # 应拒绝
 
 从**已有可信的 root SSH**取得服务器真实公开 host key（例如
 `/etc/ssh/ssh_host_ed25519_key.pub`），核对 fingerprint；在本地构造
-`<SERVER 值> ssh-ed25519 <公开 key>` 格式的 known_hosts 行，不能使用本次连接时临时
+`eventglide-ci-host ssh-ed25519 <公开 key>` 格式的 known_hosts 行；CI 固定使用 `HostKeyAlias=eventglide-ci-host`，因此无须读取或更改现有 SERVER secret 的主机名/IP。不能使用本次连接时临时
 `ssh-keyscan` 的未验证结果。若远程实际 host key 轮换，必须通过可信渠道更新 pin。
 
 GitHub Actions 使用现有 `SERVER`（裸主机名或 IPv4、22 端口），新增：
@@ -85,11 +86,13 @@ GitHub Actions 使用现有 `SERVER`（裸主机名或 IPv4、22 端口），新
 从本地使用真实 pin 验证受限连接与拒绝案例（不部署）：
 
 ```sh
-ssh -F /dev/null -i ./eventglide-ci-deploy -o IdentitiesOnly=yes -o BatchMode=yes \
-  -o StrictHostKeyChecking=yes -o UserKnownHostsFile=./known_hosts \
+ssh -F /dev/null -i ./eventglide-ci-deploy -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+  -o StrictHostKeyChecking=yes -o HostKeyAlias=eventglide-ci-host -o UpdateHostKeys=no -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=./known_hosts \
   eventglide-deploy@"$SERVER" check
 # 同样参数执行 id、deploy 非法版本均应失败，非交互式 shell/转发被拒绝。
 ```
+
+管理员同时应确认 ACR 构建 secrets 组合出的仓库与固定允许仓库完全一致，并用生产 Compose 只读核对 `docker compose --project-directory /root/eventglide -p eventglide -f /root/eventglide/docker-compose.yaml --env-file /root/eventglide/.env config --images eventglide` 仅输出当前预期镜像；检查 `docker compose up --help` 支持 --no-deps、--no-build、--pull、--wait、--wait-timeout。
 
 确认 `check` 返回当前健康版本，且旧 root 运维 SSH 仍正常；再合并本 PR。第一次成功
 发布并确认新镜像健康后，才可以规划移除**旧 CI 专用** root key 及旧 GitHub secrets。
@@ -106,7 +109,7 @@ image ID、Compose labels、running 与 healthy 状态，最后原子替换 .env
 镜像与旧 env 滚回并核实健康；不需要重新下载旧镜像。若回退也失败，明确报错，不宣称
 成功。不要删除旧镜像；由管理员在回退窗口结束后按需清理。
 
-SIGTERM/INT/HUP 尝试触发回退，但宿主机断电、SIGKILL、Docker daemon 崩溃等不能保证自动恢复。
+SIGTERM/INT/HUP 尝试触发回退（回退阶段忽略重复信号，详细回退日志保存在 root-only 的 `/run/eventglide-deploy/rollback.log`），但宿主机断电、SIGKILL、Docker daemon 崩溃等不能保证自动恢复。
 此时 .env 通常仍保持上一次健康版本；管理员可核对 `docker inspect eventglide`、
 root-owned .env 和本地镜像，使用对应的 `docker compose ... up -d --no-deps --pull never eventglide`
 恢复，并核实 health。不要在故障期间自动清理镜像或操作 MySQL/Redis。若当前容器不健康、

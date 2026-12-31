@@ -1,6 +1,7 @@
 #!/usr/bin/bash -p
 # Install root:root 0755 at /usr/local/sbin/eventglide-deploy. Never run from a writable checkout.
 set -euo pipefail
+export LC_ALL=C
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 readonly DEPLOY_DIR=/root/eventglide
@@ -93,15 +94,17 @@ fi
 old_env="" new_env="" rollback_needed=0
 cleanup() {
     local rc=$?
-    trap - EXIT HUP INT TERM
+    trap - EXIT
+    # Finish bounded recovery despite a second SSH disconnect or signal.
+    trap '' HUP INT TERM PIPE
     set +e
     if (( rollback_needed )); then
         printf 'Deployment failed/interrupted; restoring %s\n' "$old_version" >&2
-        if compose_with_timeout 150s "$old_env" up -d --no-deps --no-build --pull never --wait --wait-timeout 120 "$SERVICE" &&
-            verify_running "$old_env" "$old_version" "$old_id"; then
+        if { compose_with_timeout 150s "$old_env" up -d --no-deps --no-build --pull never --wait --wait-timeout 120 "$SERVICE" &&
+            verify_running "$old_env" "$old_version" "$old_id"; } > "$LOCK_DIR/rollback.log" 2>&1; then
             printf 'Rollback verified healthy at %s\n' "$old_version" >&2
         else
-            printf 'ERROR: rollback health not verified; immediate manual intervention required\n' >&2
+            printf 'ERROR: rollback health not verified; immediate manual intervention required (see /run/eventglide-deploy/rollback.log)\n' >&2
         fi
         # Restore previous intended version even if the rollback health check failed.
         if ! mv -fT -- "$old_env" "$ENV_FILE"; then
@@ -116,6 +119,8 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+# A closed SSH output pipe must not kill this shell before rollback.
+trap '' PIPE
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM

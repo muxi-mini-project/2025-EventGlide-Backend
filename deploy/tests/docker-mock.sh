@@ -6,6 +6,7 @@ readonly state=$dir/.test-state
 [[ $1 == --host && $2 == unix:///var/run/docker.sock && $3 == --config && $4 == /root/.docker ]] || exit 90
 shift 4
 [[ $(id -u) == 0 ]] || exit 91
+[[ $HOME == /root && -z ${DOCKER_HOST:-} && -z ${DOCKER_CONTEXT:-} && -z ${COMPOSE_FILE:-} && -z ${COMPOSE_PROJECT_NAME:-} ]] || exit 103
 iid() { printf 'sha256:%s\n' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
 current=$(cat "$state/current")
 mode=$(cat "$state/mode")
@@ -51,9 +52,12 @@ case $1 in
                     case $mode in
                         up_fail|rollback_fail) echo unhealthy > "$state/health"; exit 1 ;;
                         unhealthy) echo unhealthy > "$state/health" ;;
+                        signal) echo unhealthy > "$state/health"; sleep 1; exit 1 ;;
                     esac
                 elif [[ $mode == rollback_fail ]]; then
                     echo unhealthy > "$state/health"; exit 1
+                elif [[ $mode == signal ]]; then
+                    sleep 1
                 fi
                 ;;
             *) exit 101 ;;
