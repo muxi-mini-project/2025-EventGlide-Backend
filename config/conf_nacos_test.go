@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"net/url"
 	"os"
 	"strings"
 
@@ -101,7 +102,11 @@ func TestProductionSecretPreflight(t *testing.T) {
 	auditorKeyValid := apiKey != "" && !placeholder
 	_, _, _, _, _, _, _, scheme, dsnErr := parseNacosDSN(EgConf)
 	tlsRequested := dsnErr == nil && scheme == "https"
-	t.Logf("nacos_read_ok=true config_decode_ok=true https_requested=%t jwt_present=%t jwt_valid=%t pii_present=%t pii_valid=%t pii_strong=%t auditor_region_present=%t auditor_key_valid=%t", tlsRequested, jwtPresent, jwtValid, piiPresent, piiValid, piiStrong, regionPresent, auditorKeyValid)
+	imgURLPresent := strings.TrimSpace(conf.Imgbed.ImgURL) != ""
+	u, imgErr := url.Parse(conf.Imgbed.ImgURL)
+	imgURLValid := imgErr == nil && u != nil && u.User == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https")
+	imgHTTPS := imgURLValid && u.Scheme == "https"
+	t.Logf("nacos_read_ok=true config_decode_ok=true https_requested=%t jwt_present=%t jwt_valid=%t pii_present=%t pii_valid=%t pii_strong=%t auditor_region_present=%t auditor_key_valid=%t imgbed_url_present=%t imgbed_url_valid=%t imgbed_https=%t", tlsRequested, jwtPresent, jwtValid, piiPresent, piiValid, piiStrong, regionPresent, auditorKeyValid, imgURLPresent, imgURLValid, imgHTTPS)
 	if !jwtValid || !piiValid || !regionPresent || !auditorKeyValid {
 		t.Fatal("critical config preflight failed")
 	}
