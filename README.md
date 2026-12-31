@@ -157,7 +157,7 @@ go mod tidy
 - 新建/轮换 `piiKey`（或环境变量 `EG_PII_KEY`）应使用至少 32 字节随机密钥；已有非占位符短密钥仍可读取旧数据，启动时报警，不自动变更。已使用的公开占位符或缺失密钥仍拒绝启动。
 - 显式设置 `EVENTGLIDE_LOCAL_CONF` 后，只读取所指文件，失败即退出。未指定时唯一默认路径为 `config/conf.yaml`。本地配置必须通过运行时卷挂载而非打入镜像。
 - `auditor.region` 和 `auditor.apiKey` 必须填写真实值，缺失会导致启动失败。
-- 生产环境通过 `EVENTGLIDE_NACOS_CONF` 读取 Nacos 配置；配置加载失败会直接退出，不会静默回退本地配置。Nacos 默认使用 HTTP，可在 DSN 中加 `scheme=https` 同时启用 HTTP 登录与 gRPC TLS，并显式校验证书。默认读取容器 CA bundle `/etc/ssl/certs/ca-certificates.crt`，私有 CA 可以通过 `EVENTGLIDE_NACOS_CA_FILE` 指定文件；该文件缺失会启动失败。Nacos 缓存只使用每次启动创建的私有临时目录，不读取旧快照。
+- 生产环境通过非空 `EVENTGLIDE_NACOS_CONF` 读取 Nacos 配置；未设置或空字符串保持旧版语义（使用显式本地配置），纯空白字符串不合法。配置加载失败会直接退出，不会静默回退本地配置。Nacos 默认使用 HTTP，可在 DSN 中加 `scheme=https` 同时启用 HTTP 登录与 gRPC TLS，并显式校验证书。默认读取容器 CA bundle `/etc/ssl/certs/ca-certificates.crt`，私有 CA 可以通过 `EVENTGLIDE_NACOS_CA_FILE` 指定文件；该文件缺失会启动失败。Nacos 缓存只使用每次启动创建的私有临时目录，不读取旧快照。
 
 示例（字段参考，实际写入 `config/conf.yaml`）：
 
@@ -222,10 +222,10 @@ docker-compose up -d
 
 ### PII 历史密钥轮换（人工维护窗口）
 
-现有短 PII key 不必为本次升级立即修改。在正式轮换前，确认所有受影响的表使用事务型存储引擎（如 InnoDB），备份数据库与旧密钥，停止所有写入这些字段的服务（包括后台任务）。新密钥请随机生成至少 32 字节，通过受保护的环境变量提供旧值 `EG_PII_KEY` 和新值 `EG_PII_NEW_KEY`，不要记录在命令行或日志中。使用隔离备份环境演练：
+现有短 PII key 不必为本次升级立即修改。在正式轮换前，备份数据库与旧密钥，停止所有写入这些字段的服务（包括后台任务）以及数据库 DDL；工具会在事务开始前检查所有受影响的表均为 InnoDB。新密钥请随机生成至少 32 字节，通过受保护的环境变量提供旧值 `EG_PII_KEY` 和新值 `EG_PII_NEW_KEY`，不要记录在命令行或日志中。使用隔离备份环境演练：
 
 - `go run ./tools/migrate_pii -dsn '<测试 DSN>' -rotate -dry-run`：只读扫描并验证旧/新密钥能解密已有密文，不更新，可能加行锁。
 - `go run ./tools/migrate_pii -dsn '<目标 DSN>' -rotate -apply`：整个迁移单一事务，任何解密或更新失败均中止。支持再次执行（已经由新密钥加密的内容跳过）。
 - 成功后以相同参数再次 dry-run，确认所有表待迁移字段为零；再将 Nacos piiKey 改为完全相同的新值，并验证服务。若提交状态不确定，保持停写、验证数据库，不要直接切换密钥。后续若回滚，必须同时回滚数据库和密钥；仅回滚镜像并不能解密新数据。
 
-本工具仅处理已知 PII 列，不自动更改 Nacos 配置。部署前可在经授权且能访问当前 Nacos 的环境运行 `EVENTGLIDE_VERIFY_SECRETS=1 go test ./config -run '^TestProductionSecretPreflight$' -count=1`（通过安全方式提供实际 DSN）。只打印通过/失败，不回显配置，未授权时不要运行。
+本工具仅处理已知 PII 列，不自动更改 Nacos 配置。部署前可在经授权且能访问当前 Nacos 的环境运行 `EVENTGLIDE_VERIFY_SECRETS=1 go test ./config -run '^TestProductionSecretPreflight$' -count=1 -v`（通过安全方式提供实际 DSN）。只打印通过/失败，不回显配置，未授权时不要运行。

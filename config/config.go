@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
 	"fmt"
 	"log"
 	"net"
@@ -345,9 +346,8 @@ func getConfigFromNacos(env string) (string, error) {
 	// SDK v2 HTTP TLS uses InsecureSkipVerify=true without a CA file, even
 	// when TrustAll is false. Explicit HTTPS must fail closed instead.
 	if scheme == "https" {
-		info, err := os.Stat(clientConfig.TLSCfg.CaFile)
-		if err != nil || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("Nacos HTTPS requires a readable CA certificate bundle (%s)", NacosCAFileEnv)
+		if err := validateNacosCAFile(clientConfig.TLSCfg.CaFile); err != nil {
+			return "", err
 		}
 	}
 	configClient, err := clients.NewConfigClient(vo.NacosClientParam{
@@ -366,6 +366,21 @@ func getConfigFromNacos(env string) (string, error) {
 		return "", fmt.Errorf("nacos returned empty config content")
 	}
 	return content, nil
+}
+
+// Check the CA file before initializing the SDK, and never expose its path or
+// contents in errors (it is supplied by deployment configuration).
+func validateNacosCAFile(path string) error {
+	invalid := fmt.Errorf("Nacos HTTPS requires a readable PEM CA certificate bundle (%s)", NacosCAFileEnv)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return invalid
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !x509.NewCertPool().AppendCertsFromPEM(data) {
+		return invalid
+	}
+	return nil
 }
 
 // The SDK logger is process-global; this application only uses a short-lived

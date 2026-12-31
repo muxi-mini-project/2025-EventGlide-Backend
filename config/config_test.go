@@ -2,6 +2,12 @@ package config
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -461,5 +467,37 @@ func TestParseNacosDSNDoesNotLeakInvalidHost(t *testing.T) {
 	host, port, _, _, _, _, _, _, err := parseNacosDSN(EgConf)
 	if err != nil || host != "::1" || port != 8848 {
 		t.Fatal("IPv6 syntax not supported")
+	}
+}
+
+func TestValidateNacosCAFile(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "ca.pem")
+	if err := validateNacosCAFile(file); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	if err := validateNacosCAFile(dir); err == nil {
+		t.Fatal("directory accepted")
+	}
+	if err := os.WriteFile(file, []byte("not a certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNacosCAFile(file); err == nil {
+		t.Fatal("invalid PEM accepted")
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, &ca, &ca, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNacosCAFile(file); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -16,6 +16,9 @@ func TestRotateAllRollsBackOnBadCiphertext(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	for _, target := range targets {
+		mock.ExpectQuery(regexp.QuoteMeta(checkEngineSQL)).WithArgs(target.table).WillReturnRows(sqlmock.NewRows([]string{"ENGINE"}).AddRow("InnoDB"))
+	}
 	mock.ExpectBegin()
 	query := regexp.QuoteMeta("SELECT id, real_name FROM user WHERE id > ? ORDER BY id LIMIT ? FOR UPDATE")
 	mock.ExpectQuery(query).WithArgs(int64(0), batchSize).WillReturnRows(sqlmock.NewRows([]string{"id", "real_name"}).AddRow(1, "v1:invalid"))
@@ -59,6 +62,29 @@ func TestRotateTableWritesAndDryRunDoesNot(t *testing.T) {
 			}
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRotationRefusesNontransactionalTableBeforeBegin(t *testing.T) {
+	for _, engine := range []string{"MyISAM", ""} {
+		t.Run(engine, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			rows := sqlmock.NewRows([]string{"ENGINE"})
+			if engine != "" {
+				rows.AddRow(engine)
+			}
+			mock.ExpectQuery(regexp.QuoteMeta(checkEngineSQL)).WithArgs(targets[0].table).WillReturnRows(rows)
+			if err := rotateAll(db, oldSecret, newSecret, false); err == nil {
+				t.Fatal("rotation accepted non-InnoDB or missing table")
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)

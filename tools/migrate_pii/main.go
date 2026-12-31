@@ -201,7 +201,24 @@ func updateRow(db *sql.DB, t target, id int64, changes []change) error {
 // writers and back up the database before applying. A failed decrypt or write
 // aborts the entire transaction; do not change the Nacos key until verified.
 // The same rotation may be dry-run or resumed with already-new ciphertext.
+const checkEngineSQL = "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?"
+
+func verifyRotationEngines(db *sql.DB) error {
+	// Views, absent tables, and any engine other than InnoDB fail closed.
+	// Maintenance must also stop DDL while the migration runs.
+	for _, t := range targets {
+		var engine sql.NullString
+		if err := db.QueryRow(checkEngineSQL, t.table).Scan(&engine); err != nil || !engine.Valid || !strings.EqualFold(engine.String, "InnoDB") {
+			return fmt.Errorf("%s: rotation requires an existing InnoDB table", t.table)
+		}
+	}
+	return nil
+}
+
 func rotateAll(db *sql.DB, oldSecret, newSecret string, dryRun bool) error {
+	if err := verifyRotationEngines(db); err != nil {
+		return err
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin rotation transaction failed")
