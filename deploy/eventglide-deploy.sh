@@ -34,6 +34,7 @@ protected() {
 protected /root dir
 protected "$DEPLOY_DIR" dir
 protected "$ENV_FILE" private
+protected "$DEPLOY_DIR/runtime.env" private
 protected "$COMPOSE_FILE" file
 protected /root/.docker dir
 protected /root/.docker/config.json private

@@ -16,6 +16,7 @@ Docker socket 和 ACR 仓库，只更新 EventGlide 服务，不操作同项目 
 当前部署约定：
 
 - `/root/eventglide/docker-compose.yaml`，项目 `eventglide`、服务 `eventglide`；
+- `/root/eventglide/runtime.env` 为 root:root 0600 的业务配置，wrapper 不改写；
 - `/root/eventglide/.env` 中恰有一条 `EVENT_GLIDE=<7 hex>`，与当前健康容器镜像标签相符；
 - 允许的仓库固定为 `registry.cn-hangzhou.aliyuncs.com/muxi/event-glide`；
 - `/root/.docker/config.json` 中有该仓库的可用拉取凭据。应尽可能使用专用只读拉取凭据，
@@ -56,7 +57,7 @@ id eventglide-deploy
 
 管理员应确认 deploy 用户只有自己的组，**不能加入 docker、sudo 等高权限组**；文件
 `/root/eventglide` 及其父目录、Compose 文件、.env、root Docker config 均由 root 控制且
-无 group/other 写权限（.env 与 Docker config 0600）。若系统配置另有 AllowUsers、
+无 group/other 写权限（.env、runtime.env 与 Docker config 0600）。若系统配置另有 AllowUsers、
 AuthorizedKeysCommand、全局 Match 规则等，先验证实际有效配置；不要为了迁移修改其他账号
 的 SSH 策略。通过本机验证：
 

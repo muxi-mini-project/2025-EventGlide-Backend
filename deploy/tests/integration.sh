@@ -6,6 +6,8 @@ install -d -m 0755 "$dir"
 install -d -m 0700 /root/.docker "$state"
 printf '{}' > /root/.docker/config.json
 printf 'services: {}\n' > "$dir/docker-compose.yaml"
+printf 'RUNTIME=fixture\n' > "$dir/runtime.env"
+chmod 0600 "$dir/runtime.env"
 chmod 0644 "$dir/docker-compose.yaml"
 
 # The public-key account has no writable key/home or Docker access.
@@ -45,6 +47,7 @@ assert_version() {
     [[ $(cat "$state/current") == "$1" ]]
     grep -Fxq "EVENT_GLIDE=$1" "$dir/.env"
     grep -Fxq 'KEEP=preserved' "$dir/.env"
+    grep -Fxq 'RUNTIME=fixture' "$dir/runtime.env"
     [[ $(stat -c '%a %U:%G' "$dir/.env") == '600 root:root' ]]
 }
 
@@ -108,6 +111,9 @@ chmod 0644 "$dir/docker-compose.yaml"
 chmod 0644 "$dir/.env"
 fail /tests/deploy-remote.sh
 chmod 0600 "$dir/.env"
+chmod 0644 "$dir/runtime.env"
+fail /tests/deploy-remote.sh
+chmod 0600 "$dir/runtime.env"
 [[ ! -s "$state/calls" ]]
 exec 7>/run/eventglide-deploy/deploy.lock
 flock -n 7
