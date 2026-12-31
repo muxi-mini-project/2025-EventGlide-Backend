@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 func TestParseNacosDSN(t *testing.T) {
 	t.Setenv(EgConf, "127.0.0.1:8848?namespace=ns1&username=user1&password=pass1&group=grp1&dataId=cfg1")
 
-	server, port, ns, user, pass, group, dataId, err := parseNacosDSN(EgConf)
+	server, port, ns, user, pass, group, dataId, scheme, err := parseNacosDSN(EgConf)
 	if err != nil {
 		t.Fatalf("parseNacosDSN error: %v", err)
 	}
@@ -32,12 +33,15 @@ func TestParseNacosDSN(t *testing.T) {
 	if group != "grp1" || dataId != "cfg1" {
 		t.Fatalf("group/dataId = %q/%q", group, dataId)
 	}
+	if scheme != "http" {
+		t.Fatalf("default scheme = %q, want http", scheme)
+	}
 }
 
 func TestParseNacosDSNDefaults(t *testing.T) {
 	t.Setenv(EgConf, "nacos.example.com")
 
-	server, port, ns, _, _, group, dataId, err := parseNacosDSN(EgConf)
+	server, port, ns, _, _, group, dataId, scheme, err := parseNacosDSN(EgConf)
 	if err != nil {
 		t.Fatalf("parseNacosDSN error: %v", err)
 	}
@@ -53,11 +57,14 @@ func TestParseNacosDSNDefaults(t *testing.T) {
 	if group != "" || dataId != "" {
 		t.Fatalf("empty group/dataId = %q/%q", group, dataId)
 	}
+	if scheme != "http" {
+		t.Fatalf("default scheme = %q, want http", scheme)
+	}
 }
 
 func TestParseNacosDSNMissingEnv(t *testing.T) {
 	t.Setenv(EgConf, "")
-	if _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil {
+	if _, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil {
 		t.Fatal("expected error when env missing")
 	}
 }
@@ -277,5 +284,182 @@ func TestDecodeConfKeepsWeakSliceHook(t *testing.T) {
 	}
 	if len(out.Ports) != 2 || out.Ports[0] != 1 || out.Ports[1] != 2 {
 		t.Fatalf("ports = %v, want [1 2]", out.Ports)
+	}
+}
+
+func TestValidateConfSecretsRejectsWeakOrPlaceholder(t *testing.T) {
+	t.Setenv("EG_PII_KEY", "")
+	validKey := strings.Repeat("a", 32)
+	base := func() *Conf {
+		c := &Conf{}
+		c.JWT.Key = validKey
+		c.PIIKey = validKey
+		c.Auditor.Region = "http://localhost:8080/api/v1"
+		c.Auditor.ApiKey = "real-api-key"
+		return c
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(*Conf)
+		wantErr bool
+	}{
+		{name: "合法密钥", mutate: func(c *Conf) {}, wantErr: false},
+		{name: "JWT 占位符", mutate: func(c *Conf) { c.JWT.Key = "secret-key-for-jwt" }, wantErr: true},
+		{name: "JWT 历史弱密钥", mutate: func(c *Conf) { c.JWT.Key = "muxi-secret-key" }, wantErr: true},
+		{name: "JWT 长度不足", mutate: func(c *Conf) { c.JWT.Key = "short-key" }, wantErr: true},
+		{name: "PII 占位符", mutate: func(c *Conf) { c.PIIKey = "your-pii-encryption-key" }, wantErr: true},
+		{name: "PII 历史短密钥（兼容）", mutate: func(c *Conf) { c.PIIKey = "short" }, wantErr: false},
+		{name: "JWT 全空白", mutate: func(c *Conf) { c.JWT.Key = strings.Repeat(" ", 32) }, wantErr: true},
+		{name: "auditor apiKey 占位符", mutate: func(c *Conf) { c.Auditor.ApiKey = "apiKey" }, wantErr: true},
+		{name: "auditor apiKey 空值拒绝", mutate: func(c *Conf) { c.Auditor.ApiKey = "" }, wantErr: true},
+		{name: "auditor region 空值拒绝", mutate: func(c *Conf) { c.Auditor.Region = "" }, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := base()
+			tt.mutate(c)
+			err := validateConfSecrets(c)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateConfSecrets() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestReadLocalConfigNoExampleFallback conf.yaml 缺失时不能静默回退到公开示例配置。
+func TestReadLocalConfigNoExampleFallback(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/config", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/config/conf-example.yaml", []byte("jwt:\n  key: secret-key-for-jwt\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv(LocalConfPathEnv, "")
+
+	if _, err := readLocalConfig(); err == nil {
+		t.Fatal("只有 conf-example.yaml 时不应回退成功")
+	}
+
+	if err := os.WriteFile(dir+"/config/conf.yaml", []byte("jwt:\n  key: ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	content, err := readLocalConfig()
+	if err != nil {
+		t.Fatalf("存在 conf.yaml 时应读取成功: %v", err)
+	}
+	if !strings.Contains(content, "key: ok") {
+		t.Fatalf("读取内容不符: %q", content)
+	}
+}
+
+func TestValidateConfSecretsAllowsPIIEnvFallback(t *testing.T) {
+	validKey := strings.Repeat("a", 32)
+	c := &Conf{}
+	c.JWT.Key = validKey
+	c.Auditor.Region = "http://localhost:8080/api/v1"
+	c.Auditor.ApiKey = "real-api-key"
+
+	t.Setenv("EG_PII_KEY", validKey)
+	if err := validateConfSecrets(c); err != nil {
+		t.Fatalf("piiKey 为空时应回退 EG_PII_KEY，got %v", err)
+	}
+
+	t.Setenv("EG_PII_KEY", "")
+	if err := validateConfSecrets(c); err == nil {
+		t.Fatal("piiKey 与环境变量都缺失时应校验失败")
+	}
+}
+
+func TestParseNacosDSNScheme(t *testing.T) {
+	t.Setenv(EgConf, "nacos.example.com:8848?dataId=cfg&scheme=HTTPS")
+	if _, _, _, _, _, _, _, scheme, err := parseNacosDSN(EgConf); err != nil {
+		t.Fatalf("parseNacosDSN error: %v", err)
+	} else if scheme != "https" {
+		t.Fatalf("scheme = %q, want https", scheme)
+	}
+
+	t.Setenv(EgConf, "nacos.example.com?dataId=cfg&scheme=ftp")
+	if _, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil {
+		t.Fatal("非法 scheme 应报错")
+	}
+}
+
+func TestParseNacosDSNRejectsMalformedOrAmbiguousScheme(t *testing.T) {
+	cases := map[string]string{
+		"malformed query": "nacos.example.com:8848?password=SUPER_SECRET_VALUE&scheme=%ZZ",
+		"empty scheme":    "nacos.example.com:8848?dataId=cfg&scheme=",
+		"duplicate":       "nacos.example.com:8848?dataId=cfg&scheme=http&scheme=https",
+		"invalid":         "nacos.example.com:8848?dataId=cfg&scheme=ftp",
+	}
+	for name, dsn := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(EgConf, dsn)
+			_, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf)
+			if err == nil {
+				t.Fatalf("expected error for %q", dsn)
+			}
+			if strings.Contains(err.Error(), "SUPER_SECRET_VALUE") {
+				t.Fatalf("error 不应包含原始 DSN/密码: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadConfigContentNacosFailureDoesNotUseLocal(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.MkdirAll("config", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("config", "conf.yaml"), []byte("jwt:\n  key: local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EgConf, "127.0.0.1:1?dataId=cfg&username=u&password=p")
+
+	_, err := loadConfigContent()
+	if err == nil || !strings.Contains(err.Error(), "Nacos") {
+		t.Fatalf("显式配置 Nacos 失败时不应回退本地配置，err = %v", err)
+	}
+}
+
+func TestLocalExplicitPathDoesNotFallBack(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.Mkdir("config", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("config/conf.yaml", []byte("jwt:\n  key: fallback\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(LocalConfPathEnv, filepath.Join(dir, "missing.yaml"))
+	if _, err := readLocalConfig(); err == nil {
+		t.Fatal("unexpected default fallback")
+	}
+	t.Setenv(LocalConfPathEnv, dir)
+	if _, err := readLocalConfig(); err == nil {
+		t.Fatal("accepted nonregular file")
+	}
+}
+
+func TestSDKV2TLSAndSnapshotSettings(t *testing.T) {
+	c := newNacosClientConfig("ns", "u", "p", "https", t.TempDir())
+	if !c.DisableUseSnapShot || !c.NotLoadCacheAtStart || !c.TLSCfg.Appointed || !c.TLSCfg.Enable || c.TLSCfg.TrustAll || c.TLSCfg.CaFile == "" {
+		t.Fatal("unsafe HTTPS/Snapshot config")
+	}
+}
+
+func TestParseNacosDSNDoesNotLeakInvalidHost(t *testing.T) {
+	t.Setenv(EgConf, "u:DO_NOT_PRINT@host:8848?dataId=x")
+	if _, _, _, _, _, _, _, _, err := parseNacosDSN(EgConf); err == nil || strings.Contains(err.Error(), "DO_NOT_PRINT") {
+		t.Fatal("accepted invalid host or exposed credentials")
+	}
+	t.Setenv(EgConf, "[::1]:8848?dataId=x")
+	host, port, _, _, _, _, _, _, err := parseNacosDSN(EgConf)
+	if err != nil || host != "::1" || port != 8848 {
+		t.Fatal("IPv6 syntax not supported")
 	}
 }

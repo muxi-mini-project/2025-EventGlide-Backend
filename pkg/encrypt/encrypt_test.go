@@ -1,6 +1,7 @@
 package encrypt
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -164,5 +165,36 @@ func TestKeyMissing(t *testing.T) {
 	}
 	if _, err := Decrypt("v1:AAA"); err == nil {
 		t.Fatal("Decrypt should error when key missing")
+	}
+}
+
+func TestRotateHistoricalPIIKey(t *testing.T) {
+	const oldSecret = "old-short-key"
+	const newSecret = "new-key-0123456789abcdef0123456789abcdef"
+	t.Setenv(EnvKey, oldSecret)
+	SetKey("")
+	original, err := Encrypt("fixture name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, changed, err := Rotate(original, oldSecret, newSecret)
+	if err != nil || !changed {
+		t.Fatalf("rotation failed: %v", err)
+	}
+	if _, err := Decrypt(got); err == nil {
+		t.Fatal("new ciphertext must not decrypt with old key")
+	}
+	t.Setenv(EnvKey, newSecret)
+	if plain, err := Decrypt(got); err != nil || plain != "fixture name" {
+		t.Fatal("new key failed")
+	}
+	if same, changed, err := Rotate(got, oldSecret, newSecret); err != nil || changed || same != got {
+		t.Fatal("rotation not idempotent")
+	}
+	if _, _, err := Rotate("v1:bad", oldSecret, newSecret); !errors.Is(err, ErrDecrypt) {
+		t.Fatal("malformed ciphertext must block rotation")
+	}
+	if _, _, err := Rotate(original, "wrong-key", newSecret); !errors.Is(err, ErrDecrypt) {
+		t.Fatal("wrong old key must block rotation")
 	}
 }

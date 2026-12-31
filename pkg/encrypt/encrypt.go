@@ -48,6 +48,10 @@ func Encrypt(plain string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return encryptWithKey(plain, key)
+}
+
+func encryptWithKey(plain string, key []byte) (string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -74,6 +78,10 @@ func Decrypt(s string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return decryptWithKey(s, key)
+}
+
+func decryptWithKey(s string, key []byte) (string, error) {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, Prefix))
 	if err != nil {
 		return "", err
@@ -116,4 +124,32 @@ func loadKey() ([]byte, error) {
 func ValidateKey() error {
 	_, err := loadKey()
 	return err
+}
+
+// Rotate rewrites a value using an explicitly provided old and new key. It does
+// not change the process-global runtime key. Values authenticated by the new
+// key are already migrated; plaintext is encrypted as well. Any malformed or
+// unauthenticated v1 ciphertext is an error, never treated as plaintext.
+func Rotate(value, oldSecret, newSecret string) (result string, changed bool, err error) {
+	if strings.TrimSpace(oldSecret) == "" || len(strings.TrimSpace(newSecret)) < 32 || oldSecret == newSecret {
+		return "", false, errors.New("invalid old/new PII rotation keys")
+	}
+	if value == "" {
+		return value, false, nil
+	}
+	oldKey := sha256.Sum256([]byte(oldSecret))
+	newKey := sha256.Sum256([]byte(newSecret))
+	plain := value
+	if strings.HasPrefix(value, Prefix) {
+		if _, err := decryptWithKey(value, newKey[:]); err == nil {
+			return value, false, nil
+		}
+		var decryptErr error
+		plain, decryptErr = decryptWithKey(value, oldKey[:])
+		if decryptErr != nil {
+			return "", false, ErrDecrypt
+		}
+	}
+	result, err = encryptWithKey(plain, newKey[:])
+	return result, err == nil, err
 }

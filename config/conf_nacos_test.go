@@ -3,6 +3,9 @@ package config
 import (
 	"bytes"
 	"os"
+	"strings"
+
+	"github.com/raiki02/EG/pkg/encrypt"
 	"testing"
 
 	"github.com/spf13/viper"
@@ -59,4 +62,48 @@ func TestNacosConfParses(t *testing.T) {
 	t.Logf("线上审核模式：activity=%s post=%s",
 		(AuditorConf{Effect: probe.Auditor.Effect}).ActivityMode(),
 		(AuditorConf{Effect: probe.Auditor.Effect}).PostMode())
+}
+
+// Opt-in deployment preflight: never print remote configuration or raw
+// decoder/SDK error text. Not part of normal CI.
+func TestProductionSecretPreflight(t *testing.T) {
+	if os.Getenv("EVENTGLIDE_VERIFY_SECRETS") != "1" {
+		t.Skip("explicit preflight opt-in required")
+	}
+	if os.Getenv(EgConf) == "" {
+		t.Fatal("Nacos DSN required")
+	}
+	content, err := getConfigFromNacos(EgConf)
+	if err != nil {
+		t.Fatal("Nacos preflight read failed")
+	}
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewBufferString(content)); err != nil {
+		t.Fatal("config parse failed")
+	}
+	var conf Conf
+	if err := decodeConf(v, &conf); err != nil {
+		t.Fatal("config decode failed")
+	}
+	pii := conf.PIIKey
+	if pii == "" {
+		pii = os.Getenv(encrypt.EnvKey)
+	}
+	jwtPresent := strings.TrimSpace(conf.JWT.Key) != ""
+	jwtValid := validateSecret("jwt", conf.JWT.Key, minSecretLen) == nil
+	piiPresent := strings.TrimSpace(pii) != ""
+	piiValid := validateSecret("pii", pii, 1) == nil
+	piiStrong := validateSecret("pii", pii, minSecretLen) == nil
+	regionPresent := strings.TrimSpace(conf.Auditor.Region) != ""
+	apiKey := strings.TrimSpace(conf.Auditor.ApiKey)
+	_, placeholder := secretPlaceholders[apiKey]
+	auditorKeyValid := apiKey != "" && !placeholder
+	_, _, _, _, _, _, _, scheme, dsnErr := parseNacosDSN(EgConf)
+	tlsRequested := dsnErr == nil && scheme == "https"
+	t.Logf("nacos_read_ok=true config_decode_ok=true https_requested=%t jwt_present=%t jwt_valid=%t pii_present=%t pii_valid=%t pii_strong=%t auditor_region_present=%t auditor_key_valid=%t", tlsRequested, jwtPresent, jwtValid, piiPresent, piiValid, piiStrong, regionPresent, auditorKeyValid)
+	if !jwtValid || !piiValid || !regionPresent || !auditorKeyValid {
+		t.Fatal("critical config preflight failed")
+	}
+
 }
