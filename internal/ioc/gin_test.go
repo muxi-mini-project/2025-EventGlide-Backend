@@ -82,7 +82,7 @@ func TestTrustedProxyOnlyUsesValidatedForwardedChain(t *testing.T) {
 }
 
 func TestRejectTrustAllProxyCIDR(t *testing.T) {
-	for _, raw := range []string{"*", "0.0.0.0/0", "::/0", "nginx"} {
+	for _, raw := range []string{"*", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "nginx"} {
 		t.Run(raw, func(t *testing.T) {
 			defer func() {
 				if recover() == nil {

@@ -22,8 +22,9 @@ func ParseTrustedProxies(raw string) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s must contain explicit IP addresses or CIDR ranges", TrustedProxiesEnv)
 			}
-			ones, _ := network.Mask.Size()
-			if ones == 0 {
+			ones, bits := network.Mask.Size()
+			// IPv4-mapped IPv6 /96 also covers every IPv4 address.
+			if ones == 0 || (bits == 128 && ones <= 96 && network.IP.To4() != nil) {
 				return nil, fmt.Errorf("%s must not trust all client addresses", TrustedProxiesEnv)
 			}
 		}

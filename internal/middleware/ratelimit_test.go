@@ -166,7 +166,7 @@ func TestReserveLoginUnknownSharedPeerDoesNotLockAllUsers(t *testing.T) {
 
 func TestClientIPLimitsRequireTrustedProxy(t *testing.T) {
 	t.Setenv(clientIPLimitsEnv, "true")
-	for _, raw := range []string{"", ", ,", "*", "0.0.0.0/0", "::/0", "nginx"} {
+	for _, raw := range []string{"", ", ,", "*", "0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "nginx"} {
 		t.Run(raw, func(t *testing.T) {
 			t.Setenv(TrustedProxiesEnv, raw)
 			defer func() {
