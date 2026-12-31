@@ -60,6 +60,7 @@ func (iu *ImgUploader) uploadPrefix(studentId string) string {
 // GenQINIUToken 为当前用户签发仅能写入自己前缀的图片上传凭证，
 // 并通过 saveKey 兼容不传 key 的旧上传表单；对象名不包含学号，避免直链泄露。
 // SaveKey 与 token 绑定，一个 token 只对应一个对象名，调用方每次上传都需要重新获取 token。
+// 当前仅收紧上传路径与覆盖权限，保持旧客户端可上传文件的大小及 MIME 契约不变。
 func (iu *ImgUploader) GenQINIUToken(c context.Context, studentId string) string {
 	prefix := "uid/" + iu.uploadPrefix(studentId) + "/"
 	mac := auth.New(iu.AccessKey, iu.SerectKey)
@@ -70,8 +71,6 @@ func (iu *ImgUploader) GenQINIUToken(c context.Context, studentId string) string
 		SaveKey:         prefix + uuid.NewString(),
 		ForceSaveKey:    true,
 		Expires:         3600,
-		MimeLimit:       "image/*",
-		FsizeLimit:      10 << 20,
 	}
 	upToken := putPolicy.UploadToken(mac)
 	return upToken

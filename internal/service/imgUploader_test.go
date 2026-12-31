@@ -60,11 +60,8 @@ func TestGenQINIUTokenScopedToUserPrefix(t *testing.T) {
 	if !policy.ForceSaveKey {
 		t.Fatal("forceSaveKey 应为 true，确保不传 key 的旧表单也能落到受控对象名")
 	}
-	if policy.MimeLimit != "image/*" {
-		t.Fatalf("mimeLimit = %q, want image/*", policy.MimeLimit)
-	}
-	if policy.FsizeLimit <= 0 {
-		t.Fatalf("fsizeLimit = %d, want > 0", policy.FsizeLimit)
+	if policy.MimeLimit != "" || policy.FsizeLimit != 0 {
+		t.Fatalf("现有客户端未处理上传大小/MIME 失败，不应额外收紧: mimeLimit=%q fsizeLimit=%d", policy.MimeLimit, policy.FsizeLimit)
 	}
 
 	// 同一用户前缀稳定，不同用户隔离，每次签发的对象名不重复。
@@ -78,5 +75,19 @@ func TestGenQINIUTokenScopedToUserPrefix(t *testing.T) {
 	other := decodeQiniuPutPolicy(t, iu.GenQINIUToken(context.Background(), "2021000002"))
 	if other.Scope == policy.Scope {
 		t.Fatalf("不同用户 scope 不应相同: %q", other.Scope)
+	}
+}
+
+func TestGenQINIUTokenStableAcrossInstances(t *testing.T) {
+	cfg := &config.Conf{}
+	cfg.JWT.Key = "test-jwt-key-with-enough-length-0123456789"
+	cfg.Imgbed.AccessKey = "test-ak"
+	cfg.Imgbed.SecretKey = "test-sk"
+	cfg.Imgbed.Bucket = "test-bucket"
+	const sid = "2021000001"
+	p := decodeQiniuPutPolicy(t, NewImgUploader(cfg).GenQINIUToken(context.Background(), sid))
+	q := decodeQiniuPutPolicy(t, NewImgUploader(cfg).GenQINIUToken(context.Background(), sid))
+	if p.Scope != q.Scope || p.SaveKey == q.SaveKey {
+		t.Fatal("same stable config should produce same prefix and distinct object keys")
 	}
 }
