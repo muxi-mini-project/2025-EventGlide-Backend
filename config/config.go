@@ -2,8 +2,10 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"reflect"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
+	nacoslogger "github.com/nacos-group/nacos-sdk-go/v2/common/logger"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"github.com/raiki02/EG/pkg/encrypt"
 	"github.com/spf13/viper"
@@ -195,32 +198,46 @@ type ShenlongConf struct {
 const (
 	EgConf           = "EVENTGLIDE_NACOS_CONF"
 	LocalConfPathEnv = "EVENTGLIDE_LOCAL_CONF"
+	NacosCAFileEnv   = "EVENTGLIDE_NACOS_CA_FILE"
 )
+
+// loadConfigContent 显式配置了 Nacos 时失败即中止，避免静默回退到可能过期的本地配置；
+// 未配置 Nacos 时才读取本地配置文件。
+func loadConfigContent() (string, error) {
+	if os.Getenv(EgConf) != "" {
+		content, err := getConfigFromNacos(EgConf)
+		if err != nil {
+			return "", fmt.Errorf("Nacos 配置读取失败: %w", err)
+		}
+		return content, nil
+	}
+	content, err := readLocalConfig()
+	if err != nil {
+		return "", fmt.Errorf("无法读取本地配置: %w", err)
+	}
+	return content, nil
+}
 
 func InitConf() *Conf {
 	var _ = godotenv.Load()
-	content, err := getConfigFromNacos(EgConf)
+	content, err := loadConfigContent()
 	if err != nil {
-		log.Printf("Nacos 配置读取失败，尝试本地配置: %v", err)
-		content, err = readLocalConfig()
-		if err != nil {
-			log.Fatalf("无法读取本地配置，且 Nacos 配置获取失败: %v", err)
-			return nil
-		}
+		log.Fatal(err)
+		return nil
 	}
 
 	v := viper.New()
 	v.SetConfigType("yaml")
 
 	if err = v.ReadConfig(bytes.NewBufferString(content)); err != nil {
-		log.Fatal("配置文件解析失败:", err)
+		log.Fatal("配置文件解析失败（不回显配置内容）")
 		return nil
 	}
 
 	var eg Conf
 	err = decodeConf(v, &eg)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("配置字段解析失败（不回显配置内容）")
 		return nil
 	}
 
@@ -234,6 +251,11 @@ func InitConf() *Conf {
 		}
 	}
 
+	if err := validateConfSecrets(&eg); err != nil {
+		log.Fatalf("配置密钥校验失败: %v", err)
+		return nil
+	}
+
 	encrypt.SetKey(eg.PIIKey)
 	if err := encrypt.ValidateKey(); err != nil {
 		log.Fatalf("PII 加密密钥校验失败: %v", err)
@@ -243,65 +265,161 @@ func InitConf() *Conf {
 	return &eg
 }
 
+// minSecretLen 是签名/加密密钥的最小长度（字节），低于该长度视为弱密钥。
+const minSecretLen = 32
+
+// secretPlaceholders 是示例配置与历史默认值，出现在真实配置中说明仍在使用公开密钥。
+var secretPlaceholders = map[string]struct{}{
+	"secret-key-for-jwt":      {},
+	"your-pii-encryption-key": {},
+	"muxi-secret-key":         {},
+	"apiKey":                  {},
+}
+
+// validateConfSecrets 启动时校验关键密钥强度，拒绝静默以占位符或弱密钥运行。
+func validateConfSecrets(c *Conf) error {
+	if err := validateSecret("jwt.key", c.JWT.Key, minSecretLen); err != nil {
+		return err
+	}
+	piiKey := c.PIIKey
+	if piiKey == "" {
+		piiKey = os.Getenv(encrypt.EnvKey)
+	}
+	if err := validateSecret("piiKey", piiKey, 1); err != nil {
+		return fmt.Errorf("%w；轮换 piiKey 前需先迁移历史真名密文，否则既有数据无法解密", err)
+	}
+	// 旧版允许任意长度 PII key。禁止自动更换或裁剪，否则历史密文无法解密。
+	// 迁移工具完成原子离线轮换后再启用新 key，避免服务不可逆地丢失历史数据。
+	if len(strings.TrimSpace(piiKey)) < minSecretLen {
+		log.Print("PII 密钥使用历史短值；应安排离线轮换，不要直接更改配置")
+	}
+	if strings.TrimSpace(c.Auditor.Region) == "" {
+		return fmt.Errorf("auditor.region 不能为空，审核 SDK 启动需要有效的服务地址")
+	}
+	apiKey := strings.TrimSpace(c.Auditor.ApiKey)
+	if apiKey == "" {
+		return fmt.Errorf("auditor.apiKey 不能为空，审核 SDK 启动需要有效密钥")
+	}
+	if _, bad := secretPlaceholders[apiKey]; bad {
+		return fmt.Errorf("auditor.apiKey 仍为示例占位符，必须替换为真实密钥")
+	}
+	return nil
+}
+
+func validateSecret(name, value string, minLen int) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return fmt.Errorf("%s 不能为空或全空白", name)
+	}
+	if _, bad := secretPlaceholders[trimmed]; bad {
+		return fmt.Errorf("%s 仍为示例占位符，必须替换为随机密钥", name)
+	}
+	if len(trimmed) < minLen {
+		return fmt.Errorf("%s 长度不足 %d 字节", name, minLen)
+	}
+	return nil
+}
+
+// Use a new private temporary cache for every startup. SDK v2 writes both
+// config snapshots and encrypted-data-key subdirectories, even when disabled
+// for fallback. No shared persistent directory is modified or read.
 func getConfigFromNacos(env string) (string, error) {
-	server, port, namespace, user, pass, group, dataId, err := parseNacosDSN(env)
+	server, port, namespace, user, pass, group, dataID, scheme, err := parseNacosDSN(env)
 	if err != nil {
 		return "", err
 	}
-
 	if group == "" {
 		group = "DEFAULT_GROUP"
 	}
-	if dataId == "" {
+	if dataID == "" {
 		return "", fmt.Errorf("nacos dataId is empty in %s", env)
 	}
-
-	serverConfigs := []constant.ServerConfig{
-		{
-			IpAddr: server,
-			Port:   port,
-			Scheme: "http",
-		},
+	cacheDir, err := os.MkdirTemp("", "eventglide-nacos-")
+	if err != nil {
+		return "", fmt.Errorf("cannot create private nacos cache: %w", err)
 	}
-
-	clientConfig := constant.ClientConfig{
-		NamespaceId:         namespace,
-		Username:            user,
-		Password:            pass,
-		TimeoutMs:           5000,
-		NotLoadCacheAtStart: true,
-		// Keep remote failures visible to InitConf, which owns the local YAML fallback.
-		DisableUseSnapShot: true,
-		CacheDir:           "./data/configCache",
+	// Shutdown before removing the cache. A unique 0700 root prevents other
+	// local users from reading files regardless of the SDK's file mode.
+	defer os.RemoveAll(cacheDir)
+	nacoslogger.SetLogger(discardNacosLogger{})
+	clientConfig := newNacosClientConfig(namespace, user, pass, scheme, cacheDir)
+	// SDK v2 HTTP TLS uses InsecureSkipVerify=true without a CA file, even
+	// when TrustAll is false. Explicit HTTPS must fail closed instead.
+	if scheme == "https" {
+		if err := validateNacosCAFile(clientConfig.TLSCfg.CaFile); err != nil {
+			return "", err
+		}
 	}
-
-	configClient, err := clients.CreateConfigClient(map[string]interface{}{
-		"serverConfigs": serverConfigs,
-		"clientConfig":  clientConfig,
+	configClient, err := clients.NewConfigClient(vo.NacosClientParam{
+		ServerConfigs: []constant.ServerConfig{{IpAddr: server, Port: port, Scheme: scheme}},
+		ClientConfig:  &clientConfig,
 	})
 	if err != nil {
-		return "", fmt.Errorf("nacos client init failed: %w", err)
+		return "", fmt.Errorf("nacos client init failed (details suppressed)")
 	}
 	defer configClient.CloseClient()
-
-	content, err := configClient.GetConfig(vo.ConfigParam{
-		DataId: dataId,
-		Group:  group,
-	})
+	content, err := configClient.GetConfig(vo.ConfigParam{DataId: dataID, Group: group})
 	if err != nil {
-		return "", fmt.Errorf("nacos get config failed: %w", err)
+		return "", fmt.Errorf("nacos get config failed (details suppressed)")
 	}
-
 	if strings.TrimSpace(content) == "" {
 		return "", fmt.Errorf("nacos returned empty config content")
 	}
 	return content, nil
 }
 
-func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, group, dataId string, err error) {
+// Check the CA file before initializing the SDK, and never expose its path or
+// contents in errors (it is supplied by deployment configuration).
+func validateNacosCAFile(path string) error {
+	invalid := fmt.Errorf("Nacos HTTPS requires a readable PEM CA certificate bundle (%s)", NacosCAFileEnv)
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return invalid
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !x509.NewCertPool().AppendCertsFromPEM(data) {
+		return invalid
+	}
+	return nil
+}
+
+// The SDK logger is process-global; this application only uses a short-lived
+// configuration client. SDK v2's InitLogger keeps an already installed logger.
+// Suppress remote payloads, which the SDK may include verbatim in cache errors.
+type discardNacosLogger struct{}
+
+func (discardNacosLogger) Info(...interface{})           {}
+func (discardNacosLogger) Warn(...interface{})           {}
+func (discardNacosLogger) Error(...interface{})          {}
+func (discardNacosLogger) Debug(...interface{})          {}
+func (discardNacosLogger) Infof(string, ...interface{})  {}
+func (discardNacosLogger) Warnf(string, ...interface{})  {}
+func (discardNacosLogger) Errorf(string, ...interface{}) {}
+func (discardNacosLogger) Debugf(string, ...interface{}) {}
+func (discardNacosLogger) Close() error                  { return nil }
+
+func newNacosClientConfig(namespace, user, pass, scheme, cacheDir string) constant.ClientConfig {
+	cfg := constant.ClientConfig{
+		NamespaceId: namespace, Username: user, Password: pass, TimeoutMs: 5000,
+		NotLoadCacheAtStart: true, DisableUseSnapShot: true, CacheDir: cacheDir, LogDir: cacheDir,
+	}
+	// Scheme controls HTTP auth; SDK v2 config reads use gRPC and require
+	// TLSCfg separately. HTTPS verifies certificates using system trust roots.
+	// For the existing HTTP default, keep SDK environment-driven TLS settings.
+	if scheme == "https" {
+		caFile := os.Getenv(NacosCAFileEnv)
+		if caFile == "" {
+			caFile = "/etc/ssl/certs/ca-certificates.crt"
+		}
+		cfg.TLSCfg = constant.TLSConfig{Appointed: true, Enable: true, CaFile: caFile}
+	}
+	return cfg
+}
+
+func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, group, dataId, scheme string, err error) {
 	dsn := os.Getenv(env)
-	if dsn == "" {
-		err = fmt.Errorf("%s 环境变量未设置", env)
+	if strings.TrimSpace(dsn) == "" {
+		err = fmt.Errorf("%s 环境变量未设置或为空白", env)
 		return
 	}
 
@@ -314,23 +432,42 @@ func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, grou
 	params := url.Values{}
 
 	if len(parts) == 2 {
-		params, _ = url.ParseQuery(parts[1])
-	}
-
-	hostParts := strings.Split(host, ":")
-	server = hostParts[0]
-	if server == "" {
-		err = fmt.Errorf("%s 环境变量格式错误：缺少 server", env)
-		return
-	}
-	if len(hostParts) > 1 {
-		p, convErr := strconv.Atoi(hostParts[1])
-		if convErr != nil || p <= 0 {
-			err = fmt.Errorf("%s 环境变量端口非法: %s", env, hostParts[1])
+		var parseErr error
+		params, parseErr = url.ParseQuery(parts[1])
+		if parseErr != nil {
+			err = fmt.Errorf("%s 环境变量查询参数格式错误", env)
 			return
 		}
-		port = uint64(p)
+	}
+
+	// Reject URL/userinfo forms and avoid including host/port fragments in
+	// errors, where malformed credentials could otherwise appear.
+	if strings.ContainsAny(host, "/@ \t\r\n") {
+		err = fmt.Errorf("%s 环境变量 host 格式非法", env)
+		return
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		server = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+		if net.ParseIP(server) == nil {
+			err = fmt.Errorf("%s 环境变量 IPv6 host 格式非法", env)
+			return
+		}
+		port = 8848
+	} else if strings.Contains(host, ":") {
+		var portText string
+		var splitErr error
+		server, portText, splitErr = net.SplitHostPort(host)
+		if splitErr != nil || server == "" {
+			err = fmt.Errorf("%s 环境变量 host/port 格式非法", env)
+			return
+		}
+		port, err = strconv.ParseUint(portText, 10, 16)
+		if err != nil || port == 0 {
+			err = fmt.Errorf("%s 环境变量端口非法", env)
+			return
+		}
 	} else {
+		server = host
 		port = 8848
 	}
 
@@ -343,34 +480,44 @@ func parseNacosDSN(env string) (server string, port uint64, ns, user, pass, grou
 	pass = params.Get("password")
 	group = params.Get("group")
 	dataId = params.Get("dataId")
+	rawSchemes, hasScheme := params["scheme"]
+	if !hasScheme {
+		scheme = "http"
+	} else if len(rawSchemes) != 1 || strings.TrimSpace(rawSchemes[0]) == "" {
+		err = fmt.Errorf("%s 环境变量 scheme 为空或存在歧义", env)
+		return
+	} else {
+		scheme = strings.ToLower(strings.TrimSpace(rawSchemes[0]))
+	}
+	if scheme != "http" && scheme != "https" {
+		err = fmt.Errorf("%s 环境变量 scheme 非法（只支持 http/https）", env)
+		return
+	}
 	return
 }
 
 func readLocalConfig() (string, error) {
-	candidates := make([]string, 0, 4)
-	if p := strings.TrimSpace(os.Getenv(LocalConfPathEnv)); p != "" {
-		candidates = append(candidates, p)
+	path := os.Getenv(LocalConfPathEnv)
+	if path == "" {
+		path = "./config/conf.yaml"
+	} else if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("%s is whitespace", LocalConfPathEnv)
 	}
-	candidates = append(candidates,
-		"./config/conf.yaml",
-		"./config/conf1.yaml",
-		"./config/conf-example.yaml",
-	)
-
-	var errs []string
-	for _, path := range candidates {
-		content, err := os.ReadFile(path)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", path, err))
-			continue
-		}
-		if strings.TrimSpace(string(content)) == "" {
-			errs = append(errs, fmt.Sprintf("%s: empty file", path))
-			continue
-		}
-		log.Printf("使用本地配置文件: %s", path)
-		return string(content), nil
+	// An explicit path is authoritative. Never silently try another file.
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("无法访问本地配置: %w", err)
 	}
-
-	return "", fmt.Errorf("all local config candidates failed: %s", strings.Join(errs, "; "))
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("本地配置必须是普通文件")
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("无法读取本地配置: %w", err)
+	}
+	if strings.TrimSpace(string(content)) == "" {
+		return "", fmt.Errorf("本地配置为空")
+	}
+	log.Print("使用本地配置文件")
+	return string(content), nil
 }

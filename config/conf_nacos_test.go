@@ -2,7 +2,12 @@ package config
 
 import (
 	"bytes"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
+
+	"github.com/raiki02/EG/pkg/encrypt"
 	"testing"
 
 	"github.com/spf13/viper"
@@ -59,4 +64,65 @@ func TestNacosConfParses(t *testing.T) {
 	t.Logf("线上审核模式：activity=%s post=%s",
 		(AuditorConf{Effect: probe.Auditor.Effect}).ActivityMode(),
 		(AuditorConf{Effect: probe.Auditor.Effect}).PostMode())
+}
+
+// Opt-in deployment preflight: never print remote configuration or raw
+// decoder/SDK error text. Not part of normal CI.
+func TestProductionSecretPreflight(t *testing.T) {
+	if os.Getenv("EVENTGLIDE_VERIFY_SECRETS") != "1" {
+		t.Skip("explicit preflight opt-in required")
+	}
+	if os.Getenv(EgConf) == "" {
+		t.Fatal("Nacos DSN required")
+	}
+	content, err := getConfigFromNacos(EgConf)
+	if err != nil {
+		t.Fatal("Nacos preflight read failed")
+	}
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewBufferString(content)); err != nil {
+		t.Fatal("config parse failed")
+	}
+	var conf Conf
+	if err := decodeConf(v, &conf); err != nil {
+		t.Fatal("config decode failed")
+	}
+	pii := conf.PIIKey
+	if pii == "" {
+		pii = os.Getenv(encrypt.EnvKey)
+	}
+	jwtPresent := strings.TrimSpace(conf.JWT.Key) != ""
+	jwtValid := validateSecret("jwt", conf.JWT.Key, minSecretLen) == nil
+	piiPresent := strings.TrimSpace(pii) != ""
+	piiValid := validateSecret("pii", pii, 1) == nil
+	piiStrong := validateSecret("pii", pii, minSecretLen) == nil
+	regionPresent := strings.TrimSpace(conf.Auditor.Region) != ""
+	apiKey := strings.TrimSpace(conf.Auditor.ApiKey)
+	_, placeholder := secretPlaceholders[apiKey]
+	auditorKeyValid := apiKey != "" && !placeholder
+	_, _, _, _, _, _, _, scheme, dsnErr := parseNacosDSN(EgConf)
+	tlsRequested := dsnErr == nil && scheme == "https"
+	base := strings.TrimSpace(conf.Imgbed.ImgURL)
+	imgURLPresent := base != ""
+	bare := !strings.Contains(base, "://")
+	origin := base
+	if bare {
+		origin = "https://" + base
+	}
+	u, imgErr := url.Parse(origin)
+	imgURLValid := imgErr == nil && u != nil && u.User == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https")
+	imgHTTPS := imgURLValid && u.Scheme == "https"
+	portValid := imgURLValid
+	if portValid && u.Port() != "" {
+		n, err := strconv.ParseUint(u.Port(), 10, 16)
+		portValid = err == nil && n > 0
+	}
+	imgFECompatible := imgURLValid && portValid && imgHTTPS && bare && base == conf.Imgbed.ImgURL && !strings.HasSuffix(base, ":") && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
+
+	t.Logf("nacos_read_ok=true config_decode_ok=true https_requested=%t jwt_present=%t jwt_valid=%t pii_present=%t pii_valid=%t pii_strong=%t auditor_region_present=%t auditor_key_valid=%t imgbed_url_present=%t imgbed_url_valid=%t imgbed_https=%t imgbed_fe_compatible=%t", tlsRequested, jwtPresent, jwtValid, piiPresent, piiValid, piiStrong, regionPresent, auditorKeyValid, imgURLPresent, imgURLValid, imgHTTPS, imgFECompatible)
+	if !jwtValid || !piiValid || !regionPresent || !auditorKeyValid {
+		t.Fatal("critical config preflight failed")
+	}
+
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,7 +83,7 @@ func TestNacosSDKIntegration(t *testing.T) {
 	}
 
 	configWith := func(jwt, effect string) string {
-		return "jwt:\n  key: " + jwt + "\nmysql:\n  connMaxLifetime: 1h\npiiKey: integration-pii-key\nauditor:\n  effect: " + effect + "\n"
+		return "jwt:\n  key: " + jwt + strings.Repeat("-synthetic", 4) + "\nmysql:\n  connMaxLifetime: 1h\npiiKey: integration-pii-key\nauditor:\n  region: http://localhost:8080/api/v1\n  apiKey: synthetic-integration-key\n  effect: " + effect + "\n"
 	}
 	publish := func(dataID, dataGroup, content string) {
 		param := vo.ConfigParam{DataId: dataID, Group: dataGroup, Content: content}
@@ -98,7 +99,7 @@ func TestNacosSDKIntegration(t *testing.T) {
 	check := func(jwt, activity, post string) {
 		t.Helper()
 		c := InitConf()
-		if c == nil || c.JWT.Key != jwt || c.Mysql.ConnMaxLifetime != time.Hour ||
+		if c == nil || c.JWT.Key != jwt+strings.Repeat("-synthetic", 4) || c.Mysql.ConnMaxLifetime != time.Hour ||
 			c.Auditor.ActivityMode() != activity || c.Auditor.PostMode() != post {
 			t.Fatal("loaded application config does not match the test fixture")
 		}
@@ -116,7 +117,7 @@ func TestNacosSDKIntegration(t *testing.T) {
 	setDSN(defaultID, "")
 	check("default-group", EffectFast, EffectSlow)
 
-	// An absent configuration must still trigger the application's local fallback.
+	// Explicitly configured Nacos must never fall back to local files.
 	setDSN("eventglide-missing-"+suffix+".yaml", group)
 	if _, err := getConfigFromNacos(EgConf); err == nil {
 		t.Fatal("missing configuration did not return an error")
@@ -126,5 +127,9 @@ func TestNacosSDKIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(LocalConfPathEnv, localFile)
+	if _, err := loadConfigContent(); err == nil {
+		t.Fatal("explicit Nacos failure silently fell back")
+	}
+	t.Setenv(EgConf, "")
 	check("fallback", EffectSlow, EffectFast)
 }
