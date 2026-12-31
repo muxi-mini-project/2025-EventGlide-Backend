@@ -36,7 +36,7 @@ func HTTPStatusForError(err error) int {
 		case errs.NotFound:
 			return http.StatusNotFound
 		// 10429 为限流业务码（errs.RateLimited），映射为 429 便于客户端与网关识别。
-		case 10429:
+		case errs.RateLimited:
 			return http.StatusTooManyRequests
 		default:
 			return http.StatusBadRequest
