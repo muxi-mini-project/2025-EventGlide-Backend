@@ -85,6 +85,12 @@ jobs:
       - name: Test bounded publish retries
         run: bash scripts/test-push-image.sh
 
+      - name: Test restricted deployment contract
+        timeout-minutes: 5
+        run: |
+          docker build -f deploy/tests/Dockerfile -t eventglide:restricted-deploy-test .
+          docker run --rm --network none --hostname localhost eventglide:restricted-deploy-test
+
       # 限制 Docker 并发上传连接数，集中带宽，避免多连接争抢导致丢包。
       - name: Configure Docker
         if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
@@ -179,9 +185,15 @@ jobs:
           bash scripts/push-image.sh "$TAG"
 
   deploy:
-    # 限定主仓库，避免 fork 同步 master 时误触发发布（fork 无 secrets，构建会失败）
-    if : github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
+    # 仅主仓库 master push 且发布成功后允许生产部署。
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository_owner == 'muxi-mini-project'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    concurrency:
+      group: eventglide-production-deploy
+      cancel-in-progress: false
     needs:
       - test
       - build
@@ -189,26 +201,13 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Set up SSH key
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          ssh-keyscan -H ${{ secrets.SERVER }} >> ~/.ssh/known_hosts
-
-      - name: SSH and deploy
-        run: |
-          ssh ${{ secrets.SERVER_USER }}@${{ secrets.SERVER }} "
-            set -e
-            cd eventglide
-            echo '${{ secrets.ALIYUN_PASSWORD }}' | docker login \
-            --username=${{ secrets.ALIYUN_USERNAME }} \
-            --password-stdin \
-            ${{ secrets.ALIYUN_REGISTRY }}
-            echo 'EVENT_GLIDE=${{ needs.test.outputs.id }}' > .env
-            docker compose -f docker-compose.yaml pull
-            docker compose -f docker-compose.yaml up -d
-            docker image prune -a -f
-          "
+      - name: Deploy EventGlide (restricted SSH)
+        env:
+          SERVER: ${{ secrets.SERVER }}
+          EVENTGLIDE_DEPLOY_SSH_KEY: ${{ secrets.EVENTGLIDE_DEPLOY_SSH_KEY }}
+          EVENTGLIDE_DEPLOY_KNOWN_HOSTS: ${{ secrets.EVENTGLIDE_DEPLOY_KNOWN_HOSTS }}
+          VERSION: ${{ needs.test.outputs.id }}
+        run: bash scripts/deploy-remote.sh
