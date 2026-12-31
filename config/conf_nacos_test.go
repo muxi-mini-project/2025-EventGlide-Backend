@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/raiki02/EG/pkg/encrypt"
@@ -102,11 +103,24 @@ func TestProductionSecretPreflight(t *testing.T) {
 	auditorKeyValid := apiKey != "" && !placeholder
 	_, _, _, _, _, _, _, scheme, dsnErr := parseNacosDSN(EgConf)
 	tlsRequested := dsnErr == nil && scheme == "https"
-	imgURLPresent := strings.TrimSpace(conf.Imgbed.ImgURL) != ""
-	u, imgErr := url.Parse(conf.Imgbed.ImgURL)
+	base := strings.TrimSpace(conf.Imgbed.ImgURL)
+	imgURLPresent := base != ""
+	bare := !strings.Contains(base, "://")
+	origin := base
+	if bare {
+		origin = "https://" + base
+	}
+	u, imgErr := url.Parse(origin)
 	imgURLValid := imgErr == nil && u != nil && u.User == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https")
 	imgHTTPS := imgURLValid && u.Scheme == "https"
-	t.Logf("nacos_read_ok=true config_decode_ok=true https_requested=%t jwt_present=%t jwt_valid=%t pii_present=%t pii_valid=%t pii_strong=%t auditor_region_present=%t auditor_key_valid=%t imgbed_url_present=%t imgbed_url_valid=%t imgbed_https=%t", tlsRequested, jwtPresent, jwtValid, piiPresent, piiValid, piiStrong, regionPresent, auditorKeyValid, imgURLPresent, imgURLValid, imgHTTPS)
+	portValid := imgURLValid
+	if portValid && u.Port() != "" {
+		n, err := strconv.ParseUint(u.Port(), 10, 16)
+		portValid = err == nil && n > 0
+	}
+	imgFECompatible := imgURLValid && portValid && imgHTTPS && bare && base == conf.Imgbed.ImgURL && !strings.HasSuffix(base, ":") && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
+
+	t.Logf("nacos_read_ok=true config_decode_ok=true https_requested=%t jwt_present=%t jwt_valid=%t pii_present=%t pii_valid=%t pii_strong=%t auditor_region_present=%t auditor_key_valid=%t imgbed_url_present=%t imgbed_url_valid=%t imgbed_https=%t imgbed_fe_compatible=%t", tlsRequested, jwtPresent, jwtValid, piiPresent, piiValid, piiStrong, regionPresent, auditorKeyValid, imgURLPresent, imgURLValid, imgHTTPS, imgFECompatible)
 	if !jwtValid || !piiValid || !regionPresent || !auditorKeyValid {
 		t.Fatal("critical config preflight failed")
 	}
