@@ -1,11 +1,15 @@
 package handler
 
 import (
+	"errors"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/raiki02/EG/api/req"
 	"github.com/raiki02/EG/api/resp"
 	"github.com/raiki02/EG/internal/converter"
+	"github.com/raiki02/EG/internal/errs"
 	"github.com/raiki02/EG/internal/middleware"
 	"github.com/raiki02/EG/internal/service"
 	"github.com/raiki02/EG/pkg/ginx"
@@ -16,17 +20,34 @@ import (
 
 type UserHandler struct {
 	us *service.UserService
+	rl *middleware.RateLimiter
 	l  *zap.Logger
 }
 
-func NewUserHandler(e *gin.Engine, us *service.UserService, j *middleware.Jwt, l *logger.LoggerSet) *UserHandler {
+func NewUserHandler(e *gin.Engine, us *service.UserService, j *middleware.Jwt, rl *middleware.RateLimiter, l *logger.LoggerSet) *UserHandler {
 	u := &UserHandler{
 		us: us,
+		rl: rl,
 		l:  l.User.Named("handler"),
 	}
 	u.RegisterUserHandlers(e, j.WrapCheckToken())
 
 	return u
+}
+
+type rateCheck struct {
+	key    string
+	limit  int
+	window time.Duration
+}
+
+func (uh *UserHandler) enforceRateLimits(ctx *gin.Context, checks ...rateCheck) error {
+	for _, c := range checks {
+		if !uh.rl.Allow(ctx.Request.Context(), c.key, c.limit, c.window) {
+			return errs.ErrRateLimited
+		}
+	}
+	return nil
 }
 
 func (uh *UserHandler) RegisterUserHandlers(e *gin.Engine, handlerFunc gin.HandlerFunc) {
@@ -38,7 +59,7 @@ func (uh *UserHandler) RegisterUserHandlers(e *gin.Engine, handlerFunc gin.Handl
 		{
 			user.POST("/logout", ginx.Wrap(uh.Logout))
 			user.GET("/token/qiniu", ginx.Wrap(uh.GenQiniuToken))
-			user.GET("/info/:id", ginx.WrapRequest(uh.GetUserInfo))
+			user.GET("/info/:id", ginx.WrapRequestWithClaims(uh.GetUserInfo))
 			user.POST("/avatar", ginx.WrapRequestWithClaims(uh.UpdateAvatar))
 			user.POST("/username", ginx.WrapRequestWithClaims(uh.UpdateUsername))
 			user.POST("/search/act", ginx.WrapRequestWithClaims(uh.SearchUserAct))
@@ -48,7 +69,7 @@ func (uh *UserHandler) RegisterUserHandlers(e *gin.Engine, handlerFunc gin.Handl
 			user.POST("/like/act", ginx.WrapRequestWithClaims(uh.LoadLikeAct))
 			user.POST("/like/post", ginx.WrapRequestWithClaims(uh.LoadLikePost))
 			user.GET("/checking", ginx.WrapWithClaims(uh.Checking))
-			user.POST("/verify", ginx.WrapRequest(uh.VerifyUser))
+			user.POST("/verify", ginx.WrapRequestWithClaims(uh.VerifyUser))
 		}
 	}
 }
@@ -61,8 +82,24 @@ func (uh *UserHandler) RegisterUserHandlers(e *gin.Engine, handlerFunc gin.Handl
 // @Success 200 {object} resp.Resp{data=resp.LoginResp}
 // @Router /user/login [post]
 func (uh *UserHandler) Login(ctx *gin.Context, req_ req.LoginReq) (resp.Resp, error) {
+	// IP 维度始终计数，避免用个人维度短路后绕过共享出口配额。
+	if err := uh.enforceRateLimits(ctx,
+		rateCheck{"login:ip:" + ctx.ClientIP(), 30, time.Minute},
+	); err != nil {
+		return ginx.ReturnError(err)
+	}
+	// 学号维度基于历史失败次数在认证前拦截，避免继续向上游提交密码；
+	// 计数只由失败登录累加，成功登录不占额度。达到阈值后的拦截窗口最长 5 分钟，
+	// 紧急恢复可删除 Redis key ratelimit:login:sid:<学号>。
+	if uh.rl.Exceeded(ctx.Request.Context(), "login:sid:"+req_.StudentID, 10) {
+		return ginx.ReturnError(errs.ErrRateLimited)
+	}
 	user, token, err := uh.us.Login(ctx, req_.StudentID, req_.Password)
 	if err != nil {
+		if errors.Is(err, errs.ErrLoginFailed) {
+			// 仅记录失败尝试；达到 10 次后的下一次请求会在上游认证前被拦截。
+			uh.rl.Allow(ctx.Request.Context(), "login:sid:"+req_.StudentID, 10, 5*time.Minute)
+		}
 		return ginx.ReturnError(err)
 	}
 	return ginx.ReturnSuccess(converter.ToLoginResp(user, token))
@@ -91,12 +128,30 @@ func (uh *UserHandler) Logout(ctx *gin.Context) (resp.Resp, error) {
 // @Param id path string true "用户id"
 // @Success 200 {object} resp.Resp{data=resp.UserInfoResp}
 // @Router /user/info/{id} [get]
-func (uh *UserHandler) GetUserInfo(ctx *gin.Context, req_ req.GetUserInfoReq) (resp.Resp, error) {
+func (uh *UserHandler) GetUserInfo(ctx *gin.Context, req_ req.GetUserInfoReq, claims jwt.RegisteredClaims) (resp.Resp, error) {
+	if err := uh.enforceRateLimits(ctx,
+		rateCheck{"userinfo:sub:" + claims.Subject, 300, time.Hour},
+		rateCheck{"userinfo:ip:" + ctx.ClientIP(), 120, time.Minute},
+	); err != nil {
+		return ginx.ReturnError(err)
+	}
 	user, err := uh.us.GetUserInfo(ctx, req_.Id)
 	if err != nil {
 		return ginx.ReturnError(err)
 	}
-	return ginx.ReturnSuccess(converter.ToUserInfoResp(user))
+	info := converter.ToUserInfoResp(user)
+	return ginx.ReturnSuccess(maskUserInfo(info, claims.Subject == req_.Id))
+}
+
+// maskUserInfo 仅本人可见完整信息（含学院、学校、内部 id），他人只能看到昵称与头像。
+func maskUserInfo(info resp.UserInfoResp, self bool) resp.UserInfoResp {
+	if self {
+		return info
+	}
+	return resp.UserInfoResp{
+		Username: info.Username,
+		Avatar:   info.Avatar,
+	}
 }
 
 // UpdateAvatar
@@ -271,7 +326,14 @@ func (uh *UserHandler) Checking(ctx *gin.Context, claims jwt.RegisteredClaims) (
 // @Param req body req.VerifyUserReq true "验证请求"
 // @Success 200 {object} resp.Resp{data=resp.VerifyUserResp}
 // @Router /user/verify [post]
-func (uh *UserHandler) VerifyUser(ctx *gin.Context, req_ req.VerifyUserReq) (resp.Resp, error) {
+func (uh *UserHandler) VerifyUser(ctx *gin.Context, req_ req.VerifyUserReq, claims jwt.RegisteredClaims) (resp.Resp, error) {
+	// 按调用者而不是被查学号限流，避免任意登录用户用错名打满他人额度。
+	if err := uh.enforceRateLimits(ctx,
+		rateCheck{"verify:sub:" + claims.Subject, 20, 24 * time.Hour},
+		rateCheck{"verify:ip:" + ctx.ClientIP(), 60, time.Minute},
+	); err != nil {
+		return ginx.ReturnError(err)
+	}
 	valid, err := uh.us.VerifyUser(ctx, req_.StudentID, req_.RealName)
 	if err != nil {
 		return ginx.ReturnError(err)
