@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/raiki02/EG/api/req"
 	"github.com/raiki02/EG/config"
@@ -509,37 +510,55 @@ func (us *UserService) EnrichPostsForResponse(ctx context.Context, posts []model
 	return us.ps.EnrichForSearcher(ctx, posts, studentId)
 }
 
-// isAllowedAvatarURL 只允许使用本站图床域名的头像地址，防止存储外链追踪像素/钓鱼图片。
+// isAllowedAvatarURL 只允许本站图床 origin 的头像地址，防止存储外链追踪像素。
+// 裸域名配置按 HTTPS 解释，与小程序上传后拼接 URL 的方式一致。
 func isAllowedAvatarURL(rawURL, imgbedURL string) bool {
 	base := strings.TrimSpace(imgbedURL)
-	if base == "" {
+	if base == "" || strings.TrimSpace(rawURL) != rawURL ||
+		utf8.RuneCountInString(rawURL) > 255 {
 		return false
 	}
 	if !strings.Contains(base, "://") {
-		base = "//" + base
+		base = "https://" + base
 	}
 	baseURL, err := url.Parse(base)
-	if err != nil || baseURL.Hostname() == "" {
+	if err != nil || !validAvatarOrigin(baseURL) {
 		return false
 	}
 
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || !validAvatarOrigin(u) {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if !strings.EqualFold(u.Hostname(), baseURL.Hostname()) ||
+		u.Scheme != baseURL.Scheme || avatarOriginPort(u) != avatarOriginPort(baseURL) {
 		return false
 	}
-	if u.User != nil || u.Hostname() == "" {
+	// 规范化路径后仍须是对象；拒绝点段及旧前端上传失败占位 URL。
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	cleanPath := path.Clean(u.Path)
+	if cleanPath == "." || cleanPath == "/" {
 		return false
 	}
-	if strings.Trim(u.Path, "/") == "" {
-		return false
+	last := strings.ToLower(path.Base(cleanPath))
+	return last != "undefined" && last != "null"
+}
+
+func validAvatarOrigin(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https") &&
+		u.User == nil && u.Hostname() != ""
+}
+
+func avatarOriginPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
 	}
-	// 旧前端上传失败时可能拼出 /undefined 或 /null，明确拒绝这类伪对象名。
-	last := strings.ToLower(path.Base(u.Path))
-	if last == "undefined" || last == "null" {
-		return false
+	if u.Scheme == "https" {
+		return "443"
 	}
-	return strings.EqualFold(u.Hostname(), baseURL.Hostname())
+	return "80"
 }

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/raiki02/EG/api/req"
@@ -19,8 +20,9 @@ func TestIsAllowedAvatarURL(t *testing.T) {
 		want bool
 	}{
 		{name: "本站 https", raw: "https://mini-project.muxixyz.com/a.png", want: true},
-		{name: "本站 http", raw: "http://mini-project.muxixyz.com/a.png", want: true},
-		{name: "本站带端口", raw: "https://mini-project.muxixyz.com:8443/a.png", want: true},
+		{name: "HTTP 降级", raw: "http://mini-project.muxixyz.com/a.png", want: false},
+		{name: "非配置端口", raw: "https://mini-project.muxixyz.com:8443/a.png", want: false},
+		{name: "显式默认 HTTPS 端口", raw: "https://mini-project.muxixyz.com:443/a.png", want: true},
 		{name: "外链域名", raw: "https://evil.example.com/a.png", want: false},
 		{name: "子域名伪装", raw: "https://mini-project.muxixyz.com.evil.com/a.png", want: false},
 		{name: "相似域名", raw: "https://mini-project.muxixyz.cn/a.png", want: false},
@@ -30,6 +32,11 @@ func TestIsAllowedAvatarURL(t *testing.T) {
 		{name: "空对象路径", raw: "https://mini-project.muxixyz.com/", want: false},
 		{name: "前端错误占位 undefined", raw: "https://mini-project.muxixyz.com/undefined", want: false},
 		{name: "前端错误占位 null", raw: "https://mini-project.muxixyz.com/null", want: false},
+		{name: "点段根路径", raw: "https://mini-project.muxixyz.com/a/..", want: false},
+		{name: "编码点段", raw: "https://mini-project.muxixyz.com/a/%2e%2e", want: false},
+		{name: "编码占位", raw: "https://mini-project.muxixyz.com/%75ndefined", want: false},
+		{name: "新七牛路径格式", raw: "https://mini-project.muxixyz.com/uid/1a2b3c4d5e/ae4492f5-68e9-41e9-b3ed-b4f0924abe2f", want: true},
+		{name: "超出数据库头像列长度", raw: "https://mini-project.muxixyz.com/" + strings.Repeat("x", 256), want: false},
 	}
 
 	for _, tt := range tests {
@@ -42,6 +49,18 @@ func TestIsAllowedAvatarURL(t *testing.T) {
 
 	if isAllowedAvatarURL("https://mini-project.muxixyz.com/a.png", "") {
 		t.Fatal("未配置图床域名时应 fail-closed")
+	}
+}
+
+func TestIsAllowedAvatarURLExplicitOrigin(t *testing.T) {
+	if !isAllowedAvatarURL("https://mini-project.muxixyz.com:8443/a.png", "https://mini-project.muxixyz.com:8443") {
+		t.Fatal("explicit configured HTTPS port should work")
+	}
+	if isAllowedAvatarURL("https://mini-project.muxixyz.com/a.png", "https://mini-project.muxixyz.com:8443") {
+		t.Fatal("different port must be rejected")
+	}
+	if !isAllowedAvatarURL("http://localhost:8080/a.png", "http://localhost:8080") {
+		t.Fatal("explicit local development HTTP origin should work")
 	}
 }
 
