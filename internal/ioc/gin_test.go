@@ -60,3 +60,36 @@ func TestNewGinEngineWithTrustedProxiesList(t *testing.T) {
 		t.Fatalf("ClientIP = %q, want forwarded IP", got)
 	}
 }
+
+func TestTrustedProxyOnlyUsesValidatedForwardedChain(t *testing.T) {
+	e := newGinEngineWithTrustedProxies("127.0.0.1/32")
+	e.GET("/ip", func(c *gin.Context) { c.String(http.StatusOK, c.ClientIP()) })
+	request := func(xff, realIP string) string {
+		r := httptest.NewRequest(http.MethodGet, "/ip", nil)
+		r.RemoteAddr = "127.0.0.1:5678"
+		r.Header.Set("X-Forwarded-For", xff)
+		r.Header.Set("X-Real-IP", realIP)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, r)
+		return w.Body.String()
+	}
+	if got := request("1.1.1.1, 2.2.2.2", "3.3.3.3"); got != "2.2.2.2" {
+		t.Fatalf("want rightmost untrusted appended address, got %q", got)
+	}
+	if got := request("", "3.3.3.3"); got != "127.0.0.1" {
+		t.Fatalf("must not use alternate unverified headers: %q", got)
+	}
+}
+
+func TestRejectTrustAllProxyCIDR(t *testing.T) {
+	for _, raw := range []string{"0.0.0.0/0", "::/0"} {
+		t.Run(raw, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("trust-all CIDR must be rejected")
+				}
+			}()
+			_ = newGinEngineWithTrustedProxies(raw)
+		})
+	}
+}

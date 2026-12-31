@@ -2,6 +2,9 @@ package middleware
 
 import (
 	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,29 +54,110 @@ func TestRateLimitDimensionHidesIdentity(t *testing.T) {
 	}
 }
 
-func TestRateLimiterExceededDoesNotIncrement(t *testing.T) {
+func TestReserveLoginAtomicAcrossInstances(t *testing.T) {
+	t.Setenv(clientIPLimitsEnv, "true")
+	mr := miniredis.RunT(t)
+	ctx := context.Background()
+	clients := []*redis.Client{
+		redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+		redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+	}
+	for _, rdb := range clients {
+		t.Cleanup(func() { _ = rdb.Close() })
+	}
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ok, err := NewRateLimiter(clients[i%2]).ReserveLogin(ctx, fmt.Sprintf("ip-%d", i), "2021000001")
+			if err != nil {
+				t.Errorf("ReserveLogin: %v", err)
+			}
+			if ok {
+				allowed.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if n := allowed.Load(); n != 60 {
+		t.Fatalf("global SID quota allowed %d, want 60", n)
+	}
+	// A rejection must neither extend the window nor consume another IP's quota.
+	mr.FastForward(4 * time.Minute)
+	ok, err := NewRateLimiter(clients[0]).ReserveLogin(ctx, "new-ip", "2021000001")
+	if err != nil || ok {
+		t.Fatalf("over quota: allowed=%v err=%v", ok, err)
+	}
+	if clients[0].Exists(ctx, "ratelimit:login:ip:new-ip").Val() != 0 {
+		t.Fatal("denied attempt consumed a fresh IP quota")
+	}
+	mr.FastForward(time.Minute)
+	ok, err = NewRateLimiter(clients[0]).ReserveLogin(ctx, "new-ip", "2021000001")
+	if err != nil || !ok {
+		t.Fatalf("expired quota: allowed=%v err=%v", ok, err)
+	}
+}
+
+func TestReserveLoginIsolatesOriginAndAccount(t *testing.T) {
+	t.Setenv(clientIPLimitsEnv, "true")
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
 	rl := NewRateLimiter(rdb)
 	ctx := context.Background()
-
-	if rl.Exceeded(ctx, "login:sid:2021000001", 2) {
-		t.Fatal("没有计数时不应判定超限")
-	}
-	for i := 0; i < 2; i++ {
-		if !rl.Allow(ctx, "login:sid:2021000001", 2, time.Minute) {
-			t.Fatalf("第 %d 次应放行", i+1)
+	check := func(ip, sid string, want bool) {
+		t.Helper()
+		got, err := rl.ReserveLogin(ctx, ip, sid)
+		if err != nil || got != want {
+			t.Fatalf("ReserveLogin(%s,%s)=%v,%v want %v", ip, sid, got, err, want)
 		}
 	}
-	if !rl.Exceeded(ctx, "login:sid:2021000001", 2) {
-		t.Fatal("失败计数达到阈值后应判定超限")
+	for i := 0; i < 10; i++ {
+		check("1.2.3.4", "target", true)
 	}
-	n, err := rdb.Get(ctx, "ratelimit:login:sid:2021000001").Int()
-	if err != nil {
-		t.Fatal(err)
+	check("1.2.3.4", "target", false)
+	check("5.6.7.8", "target", true) // one source cannot exhaust the global account quota
+	for i := 0; i < 20; i++ {
+		check("1.2.3.4", fmt.Sprintf("other-%d", i), true)
 	}
-	if n != 2 {
-		t.Fatalf("Exceeded 不应增加计数，count = %d, want 2", n)
+	check("1.2.3.4", "another-account", false) // shared source quota
+	mr.FastForward(5 * time.Minute)
+	check("1.2.3.4", "target", true)
+}
+
+func TestReserveLoginFailsClosed(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	_ = rdb.Close()
+	ok, err := NewRateLimiter(rdb).ReserveLogin(context.Background(), "1.2.3.4", "target")
+	if err == nil || ok {
+		t.Fatalf("Redis failure must not permit upstream auth: allowed=%v err=%v", ok, err)
+	}
+}
+
+func TestReserveLoginUnknownSharedPeerDoesNotLockAllUsers(t *testing.T) {
+	t.Setenv(clientIPLimitsEnv, "")
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	rl := NewRateLimiter(rdb)
+	ctx := context.Background()
+	for i := 0; i < 100; i++ {
+		ok, err := rl.ReserveLogin(ctx, "172.23.0.1", fmt.Sprintf("user-%d", i))
+		if err != nil || !ok {
+			t.Fatalf("unverified shared peer must not deny different users: %v, %v", ok, err)
+		}
+	}
+	for i := 1; i < 60; i++ {
+		ok, err := rl.ReserveLogin(ctx, "172.23.0.1", "user-0")
+		if err != nil || !ok {
+			t.Fatalf("within SID quota: %v, %v", ok, err)
+		}
+	}
+	ok, err := rl.ReserveLogin(ctx, "172.23.0.2", "user-0")
+	if err != nil || ok {
+		t.Fatalf("global SID quota bypass: %v, %v", ok, err)
 	}
 }

@@ -86,11 +86,12 @@ func TestEnforceRateLimitsStopsBeforeIPWhenUserLimited(t *testing.T) {
 	}
 }
 
-func TestLoginBlocksBeforeUpstreamWhenFailureLimitExceeded(t *testing.T) {
+func TestLoginBlocksBeforeUpstreamWhenAttemptLimitExceeded(t *testing.T) {
+	t.Setenv("EVENTGLIDE_ENFORCE_CLIENT_IP_LIMITS", "false")
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
-	if err := rdb.Set(context.Background(), "ratelimit:login:sid:2021000001", 10, 5*time.Minute).Err(); err != nil {
+	if err := rdb.Set(context.Background(), "ratelimit:login:sid:2021000001", 60, 5*time.Minute).Err(); err != nil {
 		t.Fatal(err)
 	}
 	uh := &UserHandler{rl: middleware.NewRateLimiter(rdb)}
@@ -101,6 +102,31 @@ func TestLoginBlocksBeforeUpstreamWhenFailureLimitExceeded(t *testing.T) {
 
 	_, err := uh.Login(c, req.LoginReq{StudentID: "2021000001", Password: "wrong"})
 	if !errors.Is(err, errs.ErrRateLimited) {
-		t.Fatalf("学号失败计数达到阈值时应在调用上游前返回限流，got %v", err)
+		t.Fatalf("学号尝试计数达到阈值时应在调用上游前返回限流，got %v", err)
+	}
+}
+
+func TestSubjectRateLimitsUnknownSharedPeer(t *testing.T) {
+	t.Setenv("EVENTGLIDE_ENFORCE_CLIENT_IP_LIMITS", "false")
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	uh := &UserHandler{rl: middleware.NewRateLimiter(rdb)}
+
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/user/verify", nil)
+	ip := rateCheck{key: "verify:ip:172.23.0.1", limit: 1, window: time.Minute}
+	for _, sid := range []string{"one", "two", "three"} {
+		sub := rateCheck{key: "verify:sub:" + sid, limit: 1, window: time.Hour}
+		if err := uh.enforceSubjectRateLimits(c, sub, ip); err != nil {
+			t.Fatalf("different account should not share a quota: %v", err)
+		}
+		if err := uh.enforceSubjectRateLimits(c, sub, ip); !errors.Is(err, errs.ErrRateLimited) {
+			t.Fatalf("account quota must still apply: %v", err)
+		}
+	}
+	if rdb.Exists(context.Background(), "ratelimit:"+ip.key).Val() != 0 {
+		t.Fatal("IP-only quota was created with unknown peer")
 	}
 }
