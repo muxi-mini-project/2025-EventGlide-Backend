@@ -3,6 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"net/url"
+	"path"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/raiki02/EG/api/req"
 	"github.com/raiki02/EG/config"
@@ -172,6 +176,9 @@ func (us *UserService) GetUserInfo(ctx context.Context, studentId string) (*mode
 }
 
 func (us *UserService) UpdateAvatar(ctx context.Context, req req.UserAvatarReq, sid string) error {
+	if !isAllowedAvatarURL(req.AvatarUrl, us.cfg.Imgbed.ImgURL) {
+		return errs.ErrAvatarURLInvalid
+	}
 	if err := us.udh.UpdateAvatar(ctx, sid, req.AvatarUrl); err != nil {
 		us.l.Error("Failed to update avatar", zap.Error(err), zap.String("studentId", sid))
 		return errs.ErrInternal.Wrap(err)
@@ -501,4 +508,57 @@ func (us *UserService) EnrichActivitiesForResponse(ctx context.Context, acts []m
 
 func (us *UserService) EnrichPostsForResponse(ctx context.Context, posts []model.Post, studentId string) []model.PostDetail {
 	return us.ps.EnrichForSearcher(ctx, posts, studentId)
+}
+
+// isAllowedAvatarURL 只允许本站图床 origin 的头像地址，防止存储外链追踪像素。
+// 裸域名配置按 HTTPS 解释，与小程序上传后拼接 URL 的方式一致。
+func isAllowedAvatarURL(rawURL, imgbedURL string) bool {
+	base := strings.TrimSpace(imgbedURL)
+	if base == "" || strings.TrimSpace(rawURL) != rawURL ||
+		utf8.RuneCountInString(rawURL) > 255 {
+		return false
+	}
+	if !strings.Contains(base, "://") {
+		base = "https://" + base
+	}
+	baseURL, err := url.Parse(base)
+	if err != nil || !validAvatarOrigin(baseURL) {
+		return false
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil || !validAvatarOrigin(u) {
+		return false
+	}
+	if !strings.EqualFold(u.Hostname(), baseURL.Hostname()) ||
+		u.Scheme != baseURL.Scheme || avatarOriginPort(u) != avatarOriginPort(baseURL) {
+		return false
+	}
+	// 规范化路径后仍须是对象；拒绝点段及旧前端上传失败占位 URL。
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	cleanPath := path.Clean(u.Path)
+	if cleanPath == "." || cleanPath == "/" {
+		return false
+	}
+	last := strings.ToLower(path.Base(cleanPath))
+	return last != "undefined" && last != "null"
+}
+
+func validAvatarOrigin(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https") &&
+		u.User == nil && u.Hostname() != ""
+}
+
+func avatarOriginPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
