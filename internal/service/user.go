@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"net/url"
+	"path"
+	"strings"
 
 	"github.com/raiki02/EG/api/req"
 	"github.com/raiki02/EG/config"
@@ -172,6 +175,9 @@ func (us *UserService) GetUserInfo(ctx context.Context, studentId string) (*mode
 }
 
 func (us *UserService) UpdateAvatar(ctx context.Context, req req.UserAvatarReq, sid string) error {
+	if !isAllowedAvatarURL(req.AvatarUrl, us.cfg.Imgbed.ImgURL) {
+		return errs.ErrAvatarURLInvalid
+	}
 	if err := us.udh.UpdateAvatar(ctx, sid, req.AvatarUrl); err != nil {
 		us.l.Error("Failed to update avatar", zap.Error(err), zap.String("studentId", sid))
 		return errs.ErrInternal.Wrap(err)
@@ -501,4 +507,39 @@ func (us *UserService) EnrichActivitiesForResponse(ctx context.Context, acts []m
 
 func (us *UserService) EnrichPostsForResponse(ctx context.Context, posts []model.Post, studentId string) []model.PostDetail {
 	return us.ps.EnrichForSearcher(ctx, posts, studentId)
+}
+
+// isAllowedAvatarURL 只允许使用本站图床域名的头像地址，防止存储外链追踪像素/钓鱼图片。
+func isAllowedAvatarURL(rawURL, imgbedURL string) bool {
+	base := strings.TrimSpace(imgbedURL)
+	if base == "" {
+		return false
+	}
+	if !strings.Contains(base, "://") {
+		base = "//" + base
+	}
+	baseURL, err := url.Parse(base)
+	if err != nil || baseURL.Hostname() == "" {
+		return false
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Hostname() == "" {
+		return false
+	}
+	if strings.Trim(u.Path, "/") == "" {
+		return false
+	}
+	// 旧前端上传失败时可能拼出 /undefined 或 /null，明确拒绝这类伪对象名。
+	last := strings.ToLower(path.Base(u.Path))
+	if last == "undefined" || last == "null" {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), baseURL.Hostname())
 }
